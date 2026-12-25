@@ -29,6 +29,15 @@ async function start() {
     console.log(
       `[SignalBridge API] HTTP + Socket.IO listening on port ${PORT} (${process.env.NODE_ENV || 'development'}, email=${emailStatus.provider})`
     );
+    if (
+      process.env.NODE_ENV === 'production' &&
+      !emailStatus.configured &&
+      process.env.DEMO_AUTO_VERIFY !== 'true'
+    ) {
+      console.warn(
+        '[SignalBridge API] WARNING: Production email service is unconfigured. Set SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS (Gmail App Password), and SMTP_FROM (or enable DEMO_AUTO_VERIFY=true).'
+      );
+    }
   });
 
   const shutdown = async (signal) => {

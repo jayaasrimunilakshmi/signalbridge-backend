@@ -24,20 +24,69 @@ export function resolveFrontendOrigin() {
   return 'http://localhost:5173';
 }
 
+function normalizeSmtpPassword(rawPass, host) {
+  const str = String(rawPass || '');
+  // Gmail App Passwords are 16 letters often copied as "xxxx xxxx xxxx xxxx"
+  if (
+    host === 'smtp.gmail.com' &&
+    /^[a-z]{4}\s+[a-z]{4}\s+[a-z]{4}\s+[a-z]{4}$/i.test(str.trim())
+  ) {
+    return str.replace(/\s+/g, '');
+  }
+  return str;
+}
+
 function readSmtpConfig() {
   const smtpUrl = String(process.env.SMTP_URL || '').trim();
-  const user = String(process.env.SMTP_USER || process.env.EMAIL_USER || '').trim();
-  const pass = String(process.env.SMTP_PASS || process.env.EMAIL_PASS || '');
-  let host = String(process.env.SMTP_HOST || '').trim();
-  const port = Number(process.env.SMTP_PORT || 587);
-  const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === 'true' : port === 465;
+  const serviceHint = String(
+    process.env.SMTP_SERVICE || process.env.EMAIL_SERVICE || ''
+  )
+    .trim()
+    .toLowerCase();
+  const user = String(
+    process.env.SMTP_USER ||
+      process.env.EMAIL_USER ||
+      process.env.GMAIL_USER ||
+      process.env.GMAIL_EMAIL ||
+      process.env.MAIL_USER ||
+      ''
+  ).trim();
+  const rawPass =
+    process.env.SMTP_PASS ||
+    process.env.EMAIL_PASS ||
+    process.env.EMAIL_PASSWORD ||
+    process.env.GMAIL_APP_PASSWORD ||
+    process.env.GMAIL_PASS ||
+    process.env.GMAIL_PASSWORD ||
+    process.env.MAIL_PASS ||
+    '';
 
-  if (!host && user.toLowerCase().endsWith('@gmail.com')) {
+  let host = String(
+    process.env.SMTP_HOST || process.env.EMAIL_HOST || process.env.MAIL_HOST || ''
+  ).trim();
+
+  if (
+    !host &&
+    (serviceHint === 'gmail' ||
+      Boolean(process.env.GMAIL_USER || process.env.GMAIL_EMAIL || process.env.GMAIL_APP_PASSWORD) ||
+      user.toLowerCase().endsWith('@gmail.com') ||
+      user.toLowerCase().endsWith('@googlemail.com'))
+  ) {
     host = 'smtp.gmail.com';
   }
 
+  const port = Number(process.env.SMTP_PORT || process.env.EMAIL_PORT || process.env.MAIL_PORT || 587);
+  const secureEnv = process.env.SMTP_SECURE || process.env.EMAIL_SECURE;
+  const secure = secureEnv ? secureEnv === 'true' : port === 465;
+  const pass = normalizeSmtpPassword(rawPass, host);
+
   const from = String(
-    process.env.SMTP_FROM || process.env.EMAIL_FROM || process.env.AWS_SES_FROM_EMAIL || user || ''
+    process.env.SMTP_FROM ||
+      process.env.EMAIL_FROM ||
+      process.env.MAIL_FROM ||
+      process.env.AWS_SES_FROM_EMAIL ||
+      user ||
+      ''
   ).trim();
 
   const configured = Boolean(smtpUrl || (host && user && pass) || (host && !user && port));
@@ -93,6 +142,9 @@ function getSmtpTransporter(smtp) {
           host: smtp.host,
           port: smtp.port,
           secure: smtp.secure,
+          connectionTimeout: 10000,
+          greetingTimeout: 10000,
+          socketTimeout: 15000,
           ...(smtp.user ? { auth: { user: smtp.user, pass: smtp.pass } } : {}),
         });
     cachedTransportKey = fingerprint;
@@ -101,7 +153,7 @@ function getSmtpTransporter(smtp) {
 }
 
 /**
- * Sends transactional email via configured SMTP (Nodemailer) or Amazon SES,
+ * Sends transactional email via configured SMTP (Nodemailer/Gmail) or Amazon SES,
  * or safely records to local dev outbox during local/test execution.
  * Never claims email delivery succeeded in production when no provider is configured.
  */
@@ -132,7 +184,7 @@ export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, 
           delivered: false,
           provider: 'smtp',
           previewOnly: false,
-          error: 'Email delivery failed via configured SMTP server. Check SMTP credentials and port/TLS settings.',
+          error: 'Email delivery failed via configured SMTP server. Verify your Gmail address, 16-character App Password, host, and port.',
         };
       }
     }
@@ -196,7 +248,7 @@ export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, 
   }
 
   console.error(
-    '[Email] Verification email not sent: neither SMTP (SMTP_HOST/SMTP_USER/SMTP_PASS) nor Amazon SES (AWS_SES_FROM_EMAIL) is configured in production.'
+    '[Email] Verification email not sent: set SMTP_HOST=smtp.gmail.com, SMTP_PORT=587, SMTP_USER, SMTP_PASS (Gmail App Password), and SMTP_FROM on the server.'
   );
   return {
     delivered: false,
@@ -213,15 +265,23 @@ export async function sendVerificationEmail({ to, name, verificationToken }) {
   return sendTransactionalEmail({
     to,
     subject: 'Verify your SignalBridge account',
-    textBody: `Hello ${name},\n\nPlease verify your SignalBridge email address by opening:\n${verifyUrl}\n\nThis link expires in 24 hours.`,
+    textBody:
+      `Hello ${name},\n\n` +
+      `Please verify your SignalBridge email address by opening:\n${verifyUrl}\n\n` +
+      `Or paste this verification token on the Verify Email page:\n${verificationToken}\n\n` +
+      `This token expires in 24 hours.`,
     htmlBody: `
       <div style="font-family: Arial, sans-serif; color: #172033; max-width: 560px;">
         <h2 style="color: #101D35;">Verify your SignalBridge account</h2>
         <p>Hello ${escapeHtml(name)},</p>
-        <p>Thank you for registering with SignalBridge. Please confirm your email address to activate your account:</p>
+        <p>Thank you for registering with SignalBridge. Confirm your email address to activate your account:</p>
         <p><a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#2563EB;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Verify Email</a></p>
         <p style="font-size:12px;color:#475569;word-break:break-all;">Or open this link in your browser: <a href="${verifyUrl}">${escapeHtml(verifyUrl)}</a></p>
-        <p style="font-size:12px;color:#475569;">This verification link expires in 24 hours. If you did not create this account, you can safely ignore this email.</p>
+        <div style="margin:16px 0;padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;">
+          <p style="margin:0 0 6px;font-size:12px;color:#475569;">If asked for a verification token on the Verify Email page, paste:</p>
+          <code style="font-size:12px;word-break:break-all;color:#0f172a;">${escapeHtml(verificationToken)}</code>
+        </div>
+        <p style="font-size:12px;color:#475569;">This verification link and token expire in 24 hours. If you did not create this account, you can safely ignore this email.</p>
       </div>
     `,
     previewMeta: { type: 'verify-email', verifyUrl },

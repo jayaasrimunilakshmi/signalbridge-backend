@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
@@ -382,5 +383,146 @@ describe('Authentication & Session Security', () => {
     assert.equal(healthRes.status, 200);
     assert.ok('emailProvider' in healthRes.body);
     assert.ok('emailConfigured' in healthRes.body);
+  });
+
+  it('delivers actual SMTP verification email containing working link and token, validates expiry, and enables login', async () => {
+    const capturedMessages = [];
+    const smtpServer = net.createServer((socket) => {
+      let dataMode = false;
+      let rawBody = '';
+      socket.write('220 localhost ESMTP SignalBridgeTest\r\n');
+      socket.on('data', (chunk) => {
+        const text = chunk.toString('utf8');
+        if (dataMode) {
+          rawBody += text;
+          if (rawBody.includes('\r\n.\r\n')) {
+            capturedMessages.push(rawBody);
+            dataMode = false;
+            rawBody = '';
+            socket.write('250 2.0.0 OK queued\r\n');
+          }
+          return;
+        }
+        const upper = text.trim().toUpperCase();
+        if (upper.startsWith('EHLO') || upper.startsWith('HELO')) {
+          socket.write('250-localhost\r\n250 AUTH PLAIN LOGIN\r\n');
+        } else if (upper.startsWith('AUTH')) {
+          socket.write('235 2.7.0 Authentication successful\r\n');
+        } else if (upper.startsWith('MAIL FROM') || upper.startsWith('RCPT TO')) {
+          socket.write('250 2.1.0 OK\r\n');
+        } else if (upper === 'DATA') {
+          dataMode = true;
+          socket.write('354 Start mail input; end with <CRLF>.<CRLF>\r\n');
+        } else if (upper === 'QUIT') {
+          socket.write('221 2.0.0 Bye\r\n');
+          socket.end();
+        } else {
+          socket.write('250 OK\r\n');
+        }
+      });
+    });
+
+    await new Promise((resolve) => smtpServer.listen(0, '127.0.0.1', resolve));
+    const { port } = smtpServer.address();
+
+    const prevEnv = {
+      SMTP_HOST: process.env.SMTP_HOST,
+      SMTP_PORT: process.env.SMTP_PORT,
+      SMTP_SECURE: process.env.SMTP_SECURE,
+      SMTP_USER: process.env.SMTP_USER,
+      SMTP_PASS: process.env.SMTP_PASS,
+      SMTP_FROM: process.env.SMTP_FROM,
+      FRONTEND_URL: process.env.FRONTEND_URL,
+    };
+
+    try {
+      process.env.SMTP_HOST = '127.0.0.1';
+      process.env.SMTP_PORT = String(port);
+      process.env.SMTP_SECURE = 'false';
+      process.env.SMTP_USER = 'testmailer@gmail.com';
+      process.env.SMTP_PASS = 'abcd efgh ijkl mnop';
+      process.env.SMTP_FROM = 'testmailer@gmail.com';
+      process.env.FRONTEND_URL = 'https://signalbridge-frontend.vercel.app';
+
+      // Register user -> SMTP delivers verification link & token
+      const regRes = await request(app).post('/api/auth/register').send({
+        name: 'Gmail SMTP User',
+        email: 'smtp-user@gmail.com',
+        phone: '+91 98765 00001',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        role: 'citizen',
+        acceptedTerms: true,
+      });
+      assert.equal(regRes.status, 201);
+      assert.equal(regRes.body.data.emailDelivery.delivered, true);
+      assert.equal(regRes.body.data.emailDelivery.provider, 'smtp');
+      assert.equal(capturedMessages.length, 1);
+
+      const deliveredMime = capturedMessages[0].replace(/=\r\n/g, '').replace(/=3D/g, '=');
+      const tokenMatch = deliveredMime.match(/https:\/\/signalbridge-frontend\.vercel\.app\/verify-email\?token=([a-f0-9]{64})/i);
+      assert.ok(tokenMatch, 'Delivered SMTP email must contain Vercel verification URL with 64-char hex token');
+
+      // Login must remain blocked prior to verification
+      const blocked = await request(app).post('/api/auth/login').send({
+        email: 'smtp-user@gmail.com',
+        password: 'Password123!',
+      });
+      assert.equal(blocked.status, 403);
+      assert.equal(blocked.body.code, 'EMAIL_NOT_VERIFIED');
+
+      // Resend verification dispatches a second SMTP message with a fresh valid token
+      const resendRes = await request(app)
+        .post('/api/auth/resend-verification')
+        .send({ email: 'smtp-user@gmail.com' });
+      assert.equal(resendRes.status, 200);
+      assert.equal(resendRes.body.data.emailDelivery.delivered, true);
+      assert.equal(resendRes.body.data.emailDelivery.provider, 'smtp');
+      assert.equal(capturedMessages.length, 2);
+
+      const freshMime = capturedMessages[1].replace(/=\r\n/g, '').replace(/=3D/g, '=');
+      const freshMatch = freshMime.match(/https:\/\/signalbridge-frontend\.vercel\.app\/verify-email\?token=([a-f0-9]{64})/i);
+      assert.ok(freshMatch);
+
+      // Verify using token extracted from delivered SMTP email
+      const verifyRes = await request(app)
+        .post('/api/auth/verify-email')
+        .send({ token: freshMatch[1] });
+      assert.equal(verifyRes.status, 200);
+      assert.equal(verifyRes.body.data.user.isEmailVerified, true);
+
+      // Login succeeds only after verification
+      const loginOk = await request(app).post('/api/auth/login').send({
+        email: 'smtp-user@gmail.com',
+        password: 'Password123!',
+      });
+      assert.equal(loginOk.status, 200);
+      assert.equal(loginOk.body.data.user.email, 'smtp-user@gmail.com');
+
+      // Reject expired verification token
+      const { User } = await import('../src/models/User.js');
+      const { hashToken } = await import('../src/utils/crypto.js');
+      const expiredRaw = 'a'.repeat(64);
+      await User.updateOne(
+        { email: 'smtp-user@gmail.com' },
+        {
+          $set: {
+            emailVerificationTokenHash: hashToken(expiredRaw),
+            emailVerificationExpires: new Date(Date.now() - 60000),
+          },
+        }
+      );
+      const expiredRes = await request(app)
+        .post('/api/auth/verify-email')
+        .send({ token: expiredRaw });
+      assert.equal(expiredRes.status, 400);
+      assert.equal(expiredRes.body.code, 'INVALID_VERIFICATION_TOKEN');
+    } finally {
+      Object.assign(process.env, prevEnv);
+      for (const k of Object.keys(prevEnv)) {
+        if (prevEnv[k] === undefined) delete process.env[k];
+      }
+      await new Promise((resolve) => smtpServer.close(resolve));
+    }
   });
 });
