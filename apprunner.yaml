@@ -1,0 +1,21 @@
+version: 1.0
+runtime: nodejs22
+build:
+  commands:
+    build:
+      - npm ci --omit=dev
+run:
+  runtime-version: 22
+  command: node src/server.js
+  network:
+    port: 5000
+    env: PORT
+  env:
+    - name: NODE_ENV
+      value: production
+    - name: PORT
+      value: "5000"
+    - name: COOKIE_SECURE
+      value: "true"
+    - name: COOKIE_SAMESITE
+      value: "none"
