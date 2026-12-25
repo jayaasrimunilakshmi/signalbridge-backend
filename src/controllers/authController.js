@@ -125,3 +125,13 @@ export const me = asyncHandler(async (req, res) => {
     data: { user: req.user.toSafeJSON() },
   });
 });
+
+export const sessionStatus = asyncHandler(async (req, res) => {
+  res.status(200).json({
+    success: true,
+    data: {
+      authenticated: Boolean(req.user),
+      user: req.user ? req.user.toSafeJSON() : null,
+    },
+  });
+});

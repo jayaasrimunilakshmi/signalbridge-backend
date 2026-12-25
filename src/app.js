@@ -27,6 +27,7 @@ export function createApp() {
   const app = express();
 
   app.set('trust proxy', 1);
+  app.set('etag', false);
 
   app.use(
     helmet({
@@ -37,6 +38,11 @@ export function createApp() {
   app.use(express.json({ limit: '8mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
   app.use(cookieParser());
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
   app.use(apiRateLimiter);
   app.use(csrfProtection);
 

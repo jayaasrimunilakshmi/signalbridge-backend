@@ -8,6 +8,7 @@ import {
   register,
   resendVerificationEmail,
   resetPasswordHandler,
+  sessionStatus,
   verifyEmail,
 } from '../controllers/authController.js';
 import { authenticate, optionalAuthenticate } from '../middleware/authenticate.js';
@@ -37,6 +38,7 @@ router.post('/login', authRateLimiter, validateBody(loginSchema), login);
 router.post('/logout', optionalAuthenticate, logout);
 router.post('/forgot-password', authRateLimiter, validateBody(forgotPasswordSchema), forgotPassword);
 router.post('/reset-password', authRateLimiter, validateBody(resetPasswordSchema), resetPasswordHandler);
+router.get('/session', optionalAuthenticate, sessionStatus);
 router.get('/me', authenticate, me);
 
 export default router;
