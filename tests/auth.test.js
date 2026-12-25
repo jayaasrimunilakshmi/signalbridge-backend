@@ -525,4 +525,94 @@ describe('Authentication & Session Security', () => {
       await new Promise((resolve) => smtpServer.close(resolve));
     }
   });
+
+  it('prefers HTTPS Email API (Brevo/Resend) for Render Free tier, fast-fails hung SMTP without blocking registration, and allows Vercel preview CORS', async () => {
+    const prevEnv = {
+      BREVO_API_KEY: process.env.BREVO_API_KEY,
+      RESEND_API_KEY: process.env.RESEND_API_KEY,
+      EMAIL_FROM: process.env.EMAIL_FROM,
+      SMTP_HOST: process.env.SMTP_HOST,
+      SMTP_PORT: process.env.SMTP_PORT,
+      SMTP_SECURE: process.env.SMTP_SECURE,
+      SMTP_USER: process.env.SMTP_USER,
+      SMTP_PASS: process.env.SMTP_PASS,
+    };
+    const origFetch = globalThis.fetch;
+
+    // Silent TCP server that accepts connections but never responds (simulates blocked SMTP greeting / timeout)
+    const hungSmtpServer = net.createServer(() => {});
+    await new Promise((resolve) => hungSmtpServer.listen(0, '127.0.0.1', resolve));
+    const { port: hungPort } = hungSmtpServer.address();
+
+    try {
+      // 1. Brevo HTTPS API works cleanly over port 443
+      process.env.BREVO_API_KEY = 'xkeysib-test-only';
+      process.env.EMAIL_FROM = 'alerts@gmail.com';
+      const brevoStatus = getEmailConfigStatus();
+      assert.equal(brevoStatus.configured, true);
+      assert.equal(brevoStatus.provider, 'brevo-api');
+      assert.equal(brevoStatus.transportType, 'https');
+
+      let fetchUrl = '';
+      globalThis.fetch = async (url) => {
+        fetchUrl = String(url);
+        return new Response(JSON.stringify({ messageId: '<brevo-test-id>' }), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+
+      const brevoRes = await sendTransactionalEmail({
+        to: 'citizen@gmail.com',
+        subject: 'Verify',
+        textBody: 'Token',
+        htmlBody: '<p>Token</p>',
+      });
+      assert.equal(fetchUrl, 'https://api.brevo.com/v3/smtp/email');
+      assert.equal(brevoRes.delivered, true);
+      assert.equal(brevoRes.provider, 'brevo-api');
+
+      // 2. Hung SMTP fails cleanly in ~5-7s without crashing or blocking registration
+      delete process.env.BREVO_API_KEY;
+      process.env.SMTP_HOST = '127.0.0.1';
+      process.env.SMTP_PORT = String(hungPort);
+      process.env.SMTP_SECURE = 'false';
+      process.env.SMTP_USER = 'test@gmail.com';
+      process.env.SMTP_PASS = 'pass';
+
+      const t0 = Date.now();
+      const regTimeoutSafe = await request(app).post('/api/auth/register').send({
+        name: 'Hung SMTP Resilient',
+        email: 'hung-smtp@example.com',
+        phone: '+91 98765 22222',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        role: 'citizen',
+        acceptedTerms: true,
+      });
+      const elapsed = Date.now() - t0;
+      assert.equal(regTimeoutSafe.status, 201);
+      assert.equal(regTimeoutSafe.body.data.emailDelivery.delivered, false);
+      assert.match(regTimeoutSafe.body.data.emailDelivery.error, /timed out/i);
+      assert.ok(elapsed < 10000, `Expected fast fail-safe < 10s, got ${elapsed}ms`);
+
+      // 3. Vercel preview deployment origin allowed by CORS
+      const previewCors = await request(app)
+        .options('/api/auth/register')
+        .set('Origin', 'https://signalbridge-frontend-git-main-team.vercel.app')
+        .set('Access-Control-Request-Method', 'POST');
+      assert.equal(previewCors.status, 204);
+      assert.equal(
+        previewCors.headers['access-control-allow-origin'],
+        'https://signalbridge-frontend-git-main-team.vercel.app'
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      Object.assign(process.env, prevEnv);
+      for (const k of Object.keys(prevEnv)) {
+        if (prevEnv[k] === undefined) delete process.env[k];
+      }
+      await new Promise((resolve) => hungSmtpServer.close(resolve));
+    }
+  });
 });

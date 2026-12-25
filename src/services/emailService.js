@@ -6,6 +6,9 @@ const devEmailOutbox = [];
 let cachedTransportKey = '';
 let cachedTransporter = null;
 
+const SMTP_HARD_DEADLINE_MS = 7000;
+const HTTP_EMAIL_TIMEOUT_MS = 8000;
+
 const escapeHtml = (v) =>
   String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 
@@ -26,7 +29,6 @@ export function resolveFrontendOrigin() {
 
 function normalizeSmtpPassword(rawPass, host) {
   const str = String(rawPass || '');
-  // Gmail App Passwords are 16 letters often copied as "xxxx xxxx xxxx xxxx"
   if (
     host === 'smtp.gmail.com' &&
     /^[a-z]{4}\s+[a-z]{4}\s+[a-z]{4}\s+[a-z]{4}$/i.test(str.trim())
@@ -34,6 +36,55 @@ function normalizeSmtpPassword(rawPass, host) {
     return str.replace(/\s+/g, '');
   }
   return str;
+}
+
+function readHttpEmailConfig() {
+  const brevoKey = String(process.env.BREVO_API_KEY || '').trim();
+  const resendKey = String(process.env.RESEND_API_KEY || '').trim();
+  const sendgridKey = String(process.env.SENDGRID_API_KEY || '').trim();
+
+  const genericFrom = String(
+    process.env.EMAIL_FROM ||
+      process.env.SMTP_FROM ||
+      process.env.MAIL_FROM ||
+      process.env.AWS_SES_FROM_EMAIL ||
+      process.env.SMTP_USER ||
+      process.env.EMAIL_USER ||
+      process.env.GMAIL_USER ||
+      ''
+  ).trim();
+
+  if (brevoKey && genericFrom) {
+    return {
+      configured: true,
+      provider: 'brevo-api',
+      apiKey: brevoKey,
+      from: genericFrom,
+    };
+  }
+
+  if (resendKey) {
+    const resendFrom = String(
+      process.env.RESEND_FROM_EMAIL || genericFrom || 'onboarding@resend.dev'
+    ).trim();
+    return {
+      configured: true,
+      provider: 'resend-api',
+      apiKey: resendKey,
+      from: resendFrom,
+    };
+  }
+
+  if (sendgridKey && genericFrom) {
+    return {
+      configured: true,
+      provider: 'sendgrid-api',
+      apiKey: sendgridKey,
+      from: genericFrom,
+    };
+  }
+
+  return { configured: false, provider: null };
 }
 
 function readSmtpConfig() {
@@ -104,30 +155,42 @@ function readSmtpConfig() {
 }
 
 export function getEmailConfigStatus() {
-  const smtp = readSmtpConfig();
-  const aws = getAwsStatus();
+  const httpEmail = readHttpEmailConfig();
+  if (httpEmail.configured) {
+    return {
+      configured: true,
+      provider: httpEmail.provider,
+      transportType: 'https',
+      fromConfigured: Boolean(httpEmail.from),
+    };
+  }
 
+  const aws = getAwsStatus();
+  if (aws.sesConfigured) {
+    return {
+      configured: true,
+      provider: 'aws-ses',
+      transportType: 'https',
+      fromConfigured: true,
+    };
+  }
+
+  const smtp = readSmtpConfig();
   if (smtp.configured) {
     return {
       configured: true,
       provider: 'smtp',
+      transportType: 'smtp',
       host: smtp.host || 'smtp-url',
       port: smtp.port,
       fromConfigured: Boolean(smtp.from),
     };
   }
 
-  if (aws.sesConfigured) {
-    return {
-      configured: true,
-      provider: 'aws-ses',
-      fromConfigured: true,
-    };
-  }
-
   return {
     configured: false,
     provider: process.env.NODE_ENV === 'production' ? 'unconfigured' : 'local-dev-fallback',
+    transportType: 'fallback',
     fromConfigured: false,
   };
 }
@@ -136,15 +199,23 @@ function getSmtpTransporter(smtp) {
   if (!smtp.configured) return null;
   const fingerprint = `${smtp.smtpUrl ? 'url' : `${smtp.host}:${smtp.port}:${smtp.secure}`}:${smtp.user}:${Boolean(smtp.pass)}`;
   if (!cachedTransporter || cachedTransportKey !== fingerprint) {
+    if (cachedTransporter?.close) {
+      try {
+        cachedTransporter.close();
+      } catch {
+        // ignore close error
+      }
+    }
     cachedTransporter = smtp.smtpUrl
       ? nodemailer.createTransport(smtp.smtpUrl)
       : nodemailer.createTransport({
           host: smtp.host,
           port: smtp.port,
           secure: smtp.secure,
-          connectionTimeout: 10000,
-          greetingTimeout: 10000,
-          socketTimeout: 15000,
+          family: 4,
+          connectionTimeout: 5000,
+          greetingTimeout: 5000,
+          socketTimeout: 6500,
           ...(smtp.user ? { auth: { user: smtp.user, pass: smtp.pass } } : {}),
         });
     cachedTransportKey = fingerprint;
@@ -152,44 +223,125 @@ function getSmtpTransporter(smtp) {
   return cachedTransporter;
 }
 
+function parseSenderIdentity(rawFrom = '') {
+  const trimmed = String(rawFrom).trim();
+  const angleMatch = trimmed.match(/^(.*)<([^>]+)>$/);
+  if (angleMatch) {
+    return {
+      name: angleMatch[1].trim().replace(/^["']|["']$/g, '') || 'SignalBridge',
+      email: angleMatch[2].trim(),
+    };
+  }
+  return { name: 'SignalBridge', email: trimmed };
+}
+
+async function sendViaHttpApi(httpConfig, { to, subject, htmlBody, textBody }) {
+  const sender = parseSenderIdentity(httpConfig.from);
+  let url = '';
+  let headers = { 'Content-Type': 'application/json' };
+  let payload = null;
+
+  if (httpConfig.provider === 'brevo-api') {
+    url = 'https://api.brevo.com/v3/smtp/email';
+    headers['api-key'] = httpConfig.apiKey;
+    payload = {
+      sender: { name: sender.name, email: sender.email },
+      to: [{ email: to }],
+      subject,
+      htmlContent: htmlBody,
+      textContent: textBody,
+    };
+  } else if (httpConfig.provider === 'resend-api') {
+    url = 'https://api.resend.com/emails';
+    headers.Authorization = `Bearer ${httpConfig.apiKey}`;
+    payload = {
+      from: `${sender.name} <${sender.email}>`,
+      to: [to],
+      subject,
+      html: htmlBody,
+      text: textBody,
+    };
+  } else if (httpConfig.provider === 'sendgrid-api') {
+    url = 'https://api.sendgrid.com/v3/mail/send';
+    headers.Authorization = `Bearer ${httpConfig.apiKey}`;
+    payload = {
+      personalizations: [{ to: [{ email: to }] }],
+      from: { email: sender.email, name: sender.name },
+      subject,
+      content: [
+        { type: 'text/plain', value: textBody },
+        { type: 'text/html', value: htmlBody },
+      ],
+    };
+  }
+
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(HTTP_EMAIL_TIMEOUT_MS),
+    });
+
+    const rawText = await resp.text().catch(() => '');
+    if (!resp.ok) {
+      let apiMsg = `HTTP ${resp.status}`;
+      try {
+        const parsed = JSON.parse(rawText);
+        apiMsg = parsed?.message || parsed?.errors?.[0]?.message || apiMsg;
+      } catch {
+        // non-JSON response
+      }
+      console.error(`[Email:${httpConfig.provider}] Delivery failed (${resp.status}): ${apiMsg}`);
+      return {
+        delivered: false,
+        provider: httpConfig.provider,
+        previewOnly: false,
+        error: `Email API (${httpConfig.provider}) rejected delivery (${apiMsg}). Verify sender identity and API key.`,
+      };
+    }
+
+    let messageId = '';
+    try {
+      const parsed = JSON.parse(rawText);
+      messageId = parsed?.messageId || parsed?.id || '';
+    } catch {
+      // SendGrid returns 202 empty body
+    }
+
+    return {
+      delivered: true,
+      provider: httpConfig.provider,
+      previewOnly: false,
+      ...(messageId ? { messageId } : {}),
+    };
+  } catch (err) {
+    console.error(`[Email:${httpConfig.provider}] Request error: ${err.message}`);
+    return {
+      delivered: false,
+      provider: httpConfig.provider,
+      previewOnly: false,
+      error: `Email API (${httpConfig.provider}) connection error: ${err.message}`,
+    };
+  }
+}
+
 /**
- * Sends transactional email via configured SMTP (Nodemailer/Gmail) or Amazon SES,
- * or safely records to local dev outbox during local/test execution.
- * Never claims email delivery succeeded in production when no provider is configured.
+ * Sends transactional email via HTTPS Email API (Brevo / Resend / SendGrid),
+ * Amazon SES, or Nodemailer SMTP (with fast timeout guard so Render free tier never hangs HTTP requests).
  */
 export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, previewMeta = {} }) {
-  const smtp = readSmtpConfig();
-  if (smtp.configured) {
-    try {
-      const transporter = getSmtpTransporter(smtp);
-      const fromAddress = smtp.from || smtp.user || 'no-reply@signalbridge.local';
-      const info = await transporter.sendMail({
-        from: fromAddress.includes('<') ? fromAddress : `SignalBridge <${fromAddress}>`,
-        to,
-        subject,
-        text: textBody,
-        html: htmlBody,
-      });
-      return {
-        delivered: true,
-        provider: 'smtp',
-        previewOnly: false,
-        messageId: info.messageId,
-      };
-    } catch (err) {
-      console.error('[SMTP] Email delivery failed:', err.message);
-      const status = getAwsStatus();
-      if (!status.sesConfigured) {
-        return {
-          delivered: false,
-          provider: 'smtp',
-          previewOnly: false,
-          error: 'Email delivery failed via configured SMTP server. Verify your Gmail address, 16-character App Password, host, and port.',
-        };
-      }
+  // 1. Prefer HTTPS Email APIs (Port 443 — never blocked on Render Free tier)
+  const httpConfig = readHttpEmailConfig();
+  if (httpConfig.configured) {
+    const httpResult = await sendViaHttpApi(httpConfig, { to, subject, htmlBody, textBody });
+    if (httpResult.delivered) return httpResult;
+    if (!getAwsStatus().sesConfigured && !readSmtpConfig().configured) {
+      return httpResult;
     }
   }
 
+  // 2. Amazon SES (HTTPS API)
   const status = getAwsStatus();
   const sesClient = getSesClient();
 
@@ -215,16 +367,86 @@ export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, 
       };
     } catch (err) {
       console.error('[SES] Email delivery failed:', err.message);
-      return {
-        delivered: false,
-        provider: 'aws-ses',
-        previewOnly: false,
-        error: 'Email delivery failed via Amazon SES.',
-      };
+      if (!readSmtpConfig().configured) {
+        return {
+          delivered: false,
+          provider: 'aws-ses',
+          previewOnly: false,
+          error: 'Email delivery failed via Amazon SES.',
+        };
+      }
     }
   }
 
-  // Local development / automated test fallback
+  // 3. Nodemailer SMTP (works locally and on Render Paid plans; fast-fails on blocked Free-tier SMTP ports)
+  const smtp = readSmtpConfig();
+  if (smtp.configured) {
+    let deadlineTimer;
+    try {
+      const transporter = getSmtpTransporter(smtp);
+      const fromAddress = smtp.from || smtp.user || 'no-reply@signalbridge.local';
+      const sendPromise = transporter.sendMail({
+        from: fromAddress.includes('<') ? fromAddress : `SignalBridge <${fromAddress}>`,
+        to,
+        subject,
+        text: textBody,
+        html: htmlBody,
+      });
+
+      const deadlinePromise = new Promise((_, reject) => {
+        deadlineTimer = setTimeout(() => {
+          const timeoutErr = new Error('Connection timeout');
+          timeoutErr.code = 'ETIMEDOUT';
+          reject(timeoutErr);
+        }, SMTP_HARD_DEADLINE_MS);
+      });
+
+      const info = await Promise.race([sendPromise, deadlinePromise]);
+      return {
+        delivered: true,
+        provider: 'smtp',
+        previewOnly: false,
+        messageId: info.messageId,
+      };
+    } catch (err) {
+      const isTimeout =
+        err?.code === 'ETIMEDOUT' ||
+        err?.code === 'ESOCKET' ||
+        /timeout|timed out/i.test(String(err?.message || ''));
+
+      if (cachedTransporter?.close) {
+        try {
+          cachedTransporter.close();
+        } catch {
+          // ignore
+        }
+      }
+      cachedTransporter = null;
+      cachedTransportKey = '';
+
+      console.error(
+        `[SMTP] Email delivery failed (${smtp.host || 'smtp-url'}:${smtp.port}, code=${err?.code || 'UNKNOWN'}): ${err?.message}`
+      );
+      if (isTimeout) {
+        console.warn(
+          '[SMTP] Hint: Render Free web services block outbound SMTP ports (25, 465, 587). Use an HTTPS email API on port 443 (BREVO_API_KEY, RESEND_API_KEY, SENDGRID_API_KEY, or Amazon SES) or upgrade Render to a paid instance.'
+        );
+      }
+
+      return {
+        delivered: false,
+        provider: 'smtp',
+        previewOnly: false,
+        error: isTimeout
+          ? 'SMTP connection timed out. Render Free tier blocks outbound SMTP ports (25/465/587) — configure an HTTPS email API (BREVO_API_KEY, RESEND_API_KEY, or SENDGRID_API_KEY) on Render or upgrade instance.'
+          : 'Email delivery failed via configured SMTP server. Check SMTP credentials, host, and port.',
+      };
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+    }
+  }
+
+  // 4. Local development / automated test fallback
   const record = {
     to,
     subject,
@@ -248,7 +470,7 @@ export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, 
   }
 
   console.error(
-    '[Email] Verification email not sent: set SMTP_HOST=smtp.gmail.com, SMTP_PORT=587, SMTP_USER, SMTP_PASS (Gmail App Password), and SMTP_FROM on the server.'
+    '[Email] Verification email not sent: configure an HTTPS email API (BREVO_API_KEY / RESEND_API_KEY / SENDGRID_API_KEY / AWS SES) on Render Free tier, or SMTP_HOST/SMTP_USER/SMTP_PASS on paid hosting.'
   );
   return {
     delivered: false,
