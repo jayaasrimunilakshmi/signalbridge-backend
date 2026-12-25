@@ -16,7 +16,7 @@ import {
 } from '../services/authService.js';
 
 export const getCsrfToken = asyncHandler(async (req, res) => {
-  const token = issueCsrfCookie(res);
+  const token = issueCsrfCookie(res, req);
   res.status(200).json({
     success: true,
     csrfToken: token,
@@ -56,7 +56,7 @@ export const login = asyncHandler(async (req, res) => {
     userAgent: req.get('user-agent') || '',
   });
 
-  const cookieSec = getCookieSecurityOptions();
+  const cookieSec = getCookieSecurityOptions(req);
   res.cookie(AUTH_COOKIE_NAME, jwtToken, {
     httpOnly: true,
     secure: cookieSec.secure,
@@ -66,7 +66,7 @@ export const login = asyncHandler(async (req, res) => {
     maxAge: maxAgeMs,
   });
 
-  const csrfToken = issueCsrfCookie(res);
+  const csrfToken = issueCsrfCookie(res, req);
 
   res.status(200).json({
     success: true,
@@ -80,7 +80,7 @@ export const logout = asyncHandler(async (req, res) => {
     await logoutSession(req.auth, req.ip);
   }
 
-  const cookieSec = getCookieSecurityOptions();
+  const cookieSec = getCookieSecurityOptions(req);
   res.clearCookie(AUTH_COOKIE_NAME, {
     httpOnly: true,
     secure: cookieSec.secure,

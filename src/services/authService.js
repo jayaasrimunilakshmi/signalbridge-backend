@@ -26,9 +26,8 @@ export async function registerUser(input, ipAddress = '') {
 
   const existing = await User.findOne({ email: input.email }).lean();
   if (existing) {
-    // Do not expose explicit account existence details beyond generic conflict or safe message
     throw new AppError(
-      'Unable to complete registration with the provided email address.',
+      'An account with this email address already exists. Please sign in or reset your password.',
       409,
       'REGISTRATION_CONFLICT'
     );
@@ -84,6 +83,7 @@ export async function registerUser(input, ipAddress = '') {
 
   return {
     user: user.toSafeJSON(),
+    emailVerificationRequired: !user.isEmailVerified,
     emailDelivery: {
       provider: emailResult.provider,
       previewOnly: Boolean(emailResult.previewOnly),

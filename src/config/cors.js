@@ -1,9 +1,25 @@
+const PRODUCTION_FRONTEND_ORIGINS = ['https://signalbridge-frontend.vercel.app'];
+
+function normalizeOrigin(origin = '') {
+  return String(origin).trim().replace(/\/+$/, '');
+}
+
 export function getAllowedOrigins() {
-  const raw = process.env.ALLOWED_ORIGINS || process.env.FRONTEND_URL || 'http://localhost:5173';
-  return raw
+  const configuredRaw = [process.env.ALLOWED_ORIGINS, process.env.FRONTEND_URL]
+    .filter(Boolean)
+    .join(',');
+
+  const configured = configuredRaw
     .split(',')
-    .map((origin) => origin.trim())
+    .map(normalizeOrigin)
     .filter(Boolean);
+
+  const defaults =
+    process.env.NODE_ENV === 'production'
+      ? PRODUCTION_FRONTEND_ORIGINS
+      : [...PRODUCTION_FRONTEND_ORIGINS, 'http://localhost:5173', 'http://127.0.0.1:5173'];
+
+  return Array.from(new Set([...configured, ...defaults]));
 }
 
 export function buildCorsOptions() {
@@ -13,14 +29,15 @@ export function buildCorsOptions() {
     origin(origin, callback) {
       // Allow server-to-server / curl / same-origin requests with no Origin header
       if (!origin) return callback(null, true);
-      if (allowedOrigins.includes(origin)) {
+      const normalized = normalizeOrigin(origin);
+      if (allowedOrigins.includes(normalized)) {
         return callback(null, true);
       }
       return callback(new Error(`Origin ${origin} not allowed by CORS policy`), false);
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Requested-With'],
+    allowedHeaders: ['Content-Type', 'X-CSRF-Token', 'X-Requested-With', 'Authorization'],
     exposedHeaders: ['X-Request-Id'],
     maxAge: 86400,
   };

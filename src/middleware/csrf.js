@@ -6,11 +6,41 @@ export const CSRF_COOKIE_NAME = 'sb_csrf_token';
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
-export function getCookieSecurityOptions() {
+function isCrossSiteHttpsRequest(req) {
+  if (!req) return false;
+  const proto = String(req.get?.('x-forwarded-proto') || req.protocol || '').toLowerCase();
+  const isHttps = Boolean(req.secure || proto === 'https');
+  if (!isHttps) return false;
+
+  const origin = req.get?.('origin');
+  const host = req.get?.('x-forwarded-host') || req.get?.('host');
+  if (!origin || !host) return false;
+
+  try {
+    return new URL(origin).host !== host;
+  } catch {
+    return false;
+  }
+}
+
+export function getCookieSecurityOptions(req = null) {
   const isProd = process.env.NODE_ENV === 'production';
-  const sameSite = process.env.COOKIE_SAMESITE || 'lax';
+  const explicitSameSite = (process.env.COOKIE_SAMESITE || '').trim().toLowerCase();
+  const crossSiteHttps = isCrossSiteHttpsRequest(req);
+
+  let sameSite = ['lax', 'strict', 'none'].includes(explicitSameSite)
+    ? explicitSameSite
+    : isProd
+    ? 'none'
+    : 'lax';
+
+  // Cross-origin Vercel frontend -> Render backend over HTTPS requires SameSite=None; Secure
+  if (crossSiteHttps && sameSite !== 'strict') {
+    sameSite = 'none';
+  }
+
   const baseSecure = process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === 'true' : isProd;
-  const secure = sameSite === 'none' ? true : baseSecure;
+  const secure = sameSite === 'none' || crossSiteHttps ? true : baseSecure;
   const domain = process.env.COOKIE_DOMAIN || undefined;
 
   return {
@@ -20,11 +50,11 @@ export function getCookieSecurityOptions() {
   };
 }
 
-export function issueCsrfCookie(res) {
+export function issueCsrfCookie(res, req = null) {
   const token = crypto.randomBytes(24).toString('hex');
-  const sec = getCookieSecurityOptions();
+  const sec = getCookieSecurityOptions(req);
   res.cookie(CSRF_COOKIE_NAME, token, {
-    httpOnly: false, // Readable by frontend JS to send in X-CSRF-Token header
+    httpOnly: false, // Readable on same-origin JS; also returned in JSON body for cross-origin frontends
     secure: sec.secure,
     sameSite: sec.sameSite,
     ...(sec.domain ? { domain: sec.domain } : {}),

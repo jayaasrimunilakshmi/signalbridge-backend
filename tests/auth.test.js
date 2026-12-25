@@ -208,4 +208,88 @@ describe('Authentication & Session Security', () => {
     const secondRevoked = await request(app).get('/api/auth/me').set('Cookie', secondCookies);
     assert.equal(secondRevoked.status, 401);
   });
+
+  it('registers all 5 public roles with pending responder verification, validates phone, rejects duplicates, and allows production Vercel CORS + cross-site cookies', async () => {
+    // Reject invalid phone format
+    const invalidPhone = await request(app).post('/api/auth/register').send({
+      name: 'Bad Phone User',
+      email: 'badphone@example.com',
+      phone: 'abc-not-phone',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
+      role: 'citizen',
+      acceptedTerms: true,
+    });
+    assert.equal(invalidPhone.status, 400);
+    assert.equal(invalidPhone.body.code, 'VALIDATION_ERROR');
+
+    const roles = [
+      { role: 'citizen', email: 'cit-role@example.com' },
+      { role: 'volunteer', email: 'vol-role@example.com', serviceArea: 'Velachery' },
+      { role: 'police', email: 'pol-role@example.com', department: 'J-7 Police', badgeReference: 'POL-101' },
+      { role: 'ambulance', email: 'amb-role@example.com', department: '108 EMS', badgeReference: 'EMS-202' },
+      { role: 'rescue', email: 'res-role@example.com', department: 'SDRF Unit', badgeReference: 'RES-303' },
+    ];
+
+    for (const r of roles) {
+      const res = await request(app).post('/api/auth/register').send({
+        name: `Role ${r.role}`,
+        email: r.email,
+        phone: '+91 98765 43210',
+        password: 'Password123!',
+        confirmPassword: 'Password123!',
+        role: r.role,
+        serviceArea: r.serviceArea || '',
+        department: r.department || '',
+        badgeReference: r.badgeReference || '',
+        acceptedTerms: true,
+      });
+      assert.equal(res.status, 201);
+      assert.equal(res.body.data.user.role, r.role);
+      assert.equal(res.body.data.user.phone, '+91 98765 43210');
+
+      if (r.role === 'citizen') {
+        assert.equal(res.body.data.user.responderVerificationStatus, 'none');
+      } else {
+        assert.equal(res.body.data.user.responderVerificationStatus, 'pending');
+        if (r.role === 'volunteer') {
+          assert.equal(res.body.data.user.volunteerStatus, 'pending');
+        }
+      }
+    }
+
+    // Duplicate email -> 409 REGISTRATION_CONFLICT
+    const dupRes = await request(app).post('/api/auth/register').send({
+      name: 'Duplicate Citizen',
+      email: 'cit-role@example.com',
+      phone: '+91 98765 43210',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
+      role: 'citizen',
+      acceptedTerms: true,
+    });
+    assert.equal(dupRes.status, 409);
+    assert.equal(dupRes.body.code, 'REGISTRATION_CONFLICT');
+
+    // CORS preflight from https://signalbridge-frontend.vercel.app
+    const corsRes = await request(app)
+      .options('/api/auth/register')
+      .set('Origin', 'https://signalbridge-frontend.vercel.app')
+      .set('Access-Control-Request-Method', 'POST')
+      .set('Access-Control-Request-Headers', 'content-type,x-csrf-token');
+    assert.equal(corsRes.status, 204);
+    assert.equal(corsRes.headers['access-control-allow-origin'], 'https://signalbridge-frontend.vercel.app');
+    assert.equal(corsRes.headers['access-control-allow-credentials'], 'true');
+
+    // Cross-site HTTPS request issues SameSite=None; Secure CSRF cookie
+    const crossSiteCsrf = await request(app)
+      .get('/api/auth/csrf-token')
+      .set('Origin', 'https://signalbridge-frontend.vercel.app')
+      .set('Host', 'signalbridge-backend-lxhl.onrender.com')
+      .set('X-Forwarded-Proto', 'https');
+    assert.equal(crossSiteCsrf.status, 200);
+    const csrfCookieHeader = (crossSiteCsrf.headers['set-cookie'] || [])[0] || '';
+    assert.ok(csrfCookieHeader.includes('SameSite=None'));
+    assert.ok(csrfCookieHeader.includes('Secure'));
+  });
 });

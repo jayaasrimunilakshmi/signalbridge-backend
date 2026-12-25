@@ -35,6 +35,10 @@ async function openConnection() {
   const useMemory = process.env.USE_IN_MEMORY_DB === 'true';
   let uri = process.env.MONGODB_URI;
 
+  if (useMemory && process.env.NODE_ENV === 'production') {
+    console.warn('[DB] Ignoring USE_IN_MEMORY_DB=true in production; connecting to MONGODB_URI.');
+  }
+
   if (useMemory && process.env.NODE_ENV !== 'production') {
     const { MongoMemoryServer } = await import('mongodb-memory-server');
     const systemBinary = findLocalMongodBinary();

@@ -9,11 +9,24 @@ const strongPassword = z
   .regex(/[a-z]/, 'Password must contain at least one lowercase letter.')
   .regex(/[0-9]/, 'Password must contain at least one number.');
 
+const phoneSchema = z
+  .string()
+  .trim()
+  .max(25, 'Phone number must not exceed 25 characters.')
+  .refine(
+    (val) => {
+      if (!val) return true;
+      const digits = val.replace(/\D/g, '');
+      return /^\+?[0-9\s().-]+$/.test(val) && digits.length >= 7 && digits.length <= 15;
+    },
+    { message: 'Please enter a valid phone number (7 to 15 digits).' }
+  );
+
 export const registerSchema = z
   .object({
     name: z.string().trim().min(2, 'Full name must be at least 2 characters.').max(100),
     email: z.string().trim().email('Please provide a valid email address.').toLowerCase(),
-    phone: z.string().trim().max(25).optional().default(''),
+    phone: phoneSchema.optional().default(''),
     password: strongPassword,
     confirmPassword: z.string(),
     preferredLanguage: z.enum(['en', 'ta']).default('en'),
@@ -66,7 +79,7 @@ export const resetPasswordSchema = z
 
 export const updateProfileSchema = z.object({
   name: z.string().trim().min(2).max(100).optional(),
-  phone: z.string().trim().max(25).optional(),
+  phone: phoneSchema.optional(),
   preferredLanguage: z.enum(['en', 'ta']).optional(),
   volunteerAvailability: z.enum(['available', 'busy', 'offline']).optional(),
   volunteerSkills: z.array(z.string().trim().max(60)).max(15).optional(),
