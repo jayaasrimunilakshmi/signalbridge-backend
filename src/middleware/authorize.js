@@ -1,5 +1,7 @@
 import { AppError } from '../utils/AppError.js';
 
+export const RESPONDER_ROLES = ['volunteer', 'police', 'ambulance', 'rescue'];
+
 /**
  * Role-based authorization middleware.
  * Must be placed after `authenticate`.
@@ -21,24 +23,33 @@ export function authorize(...allowedRoles) {
 }
 
 /**
- * Ensures volunteer-only actions requiring coordinator verification cannot be invoked by unverified volunteers.
+ * Ensures volunteer or responder actions requiring coordinator verification
+ * cannot be invoked by unverified accounts.
  */
-export function requireVerifiedVolunteer(req, res, next) {
+export function requireVerifiedResponder(req, res, next) {
   if (!req.user) {
     return next(new AppError('Authentication required.', 401, 'AUTH_REQUIRED'));
   }
 
   if (req.user.role === 'admin') return next();
 
-  if (req.user.role === 'volunteer' && req.user.volunteerStatus === 'verified') {
-    return next();
+  if (RESPONDER_ROLES.includes(req.user.role)) {
+    const isVerified =
+      req.user.responderVerificationStatus === 'verified' ||
+      req.user.volunteerStatus === 'verified';
+    if (isVerified) {
+      return next();
+    }
   }
 
   return next(
     new AppError(
-      'Your volunteer account must be verified by a coordinator before performing this action.',
+      'Your responder account must be verified by a coordinator before performing this action.',
       403,
       'VOLUNTEER_NOT_VERIFIED'
     )
   );
 }
+
+// Keep alias so existing route imports remain compatible
+export const requireVerifiedVolunteer = requireVerifiedResponder;

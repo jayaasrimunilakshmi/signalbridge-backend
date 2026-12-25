@@ -2,8 +2,9 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { v4 as uuidv4 } from 'uuid';
 import { clearTestDb, createAuthenticatedAgent, setupTestDb, teardownTestDb } from './testHelpers.js';
-import { computeQrChecksum } from '../src/services/qrValidationService.js';
+import { computeRelayChecksum } from '../src/services/relayValidationService.js';
 import { EmergencyRequest } from '../src/models/EmergencyRequest.js';
+import { RelayMessage } from '../src/models/RelayMessage.js';
 
 let app;
 
@@ -19,34 +20,51 @@ after(async () => {
   await teardownTestDb();
 });
 
-describe('Offline QR Validation & Cloud Synchronization', () => {
-  it('rejects QR payloads containing forbidden sensitive fields', async () => {
+describe('Offline D2D Relay Validation & Cloud Synchronization', () => {
+  it('rejects device relay payloads containing forbidden sensitive fields or expired TTL', async () => {
     const volunteer = await createAuthenticatedAgent(app, {
       role: 'volunteer',
-      email: 'qrvol@example.com',
+      email: 'relayvol@example.com',
       verifiedVolunteer: true,
     });
 
     const badPayload = {
-      v: 1,
+      v: 2,
       id: uuidv4(),
       cat: 'water',
       desc: 'Need water packs',
       loc: 'Ward 3',
       ts: new Date().toISOString(),
-      origin: 'offline_qr',
-      password: 'should-never-be-in-qr',
+      channel: 'ble_gatt',
+      password: 'should-never-be-in-relay',
     };
 
     const res = await volunteer.agent
-      .post('/api/qr/validate')
+      .post('/api/relay/validate')
       .set('X-CSRF-Token', volunteer.csrfToken)
       .send({ payload: badPayload });
     assert.equal(res.status, 400);
-    assert.equal(res.body.code, 'QR_PRIVACY_VIOLATION');
+    assert.equal(res.body.code, 'RELAY_PRIVACY_VIOLATION');
+
+    const expiredPayload = {
+      v: 2,
+      id: uuidv4(),
+      cat: 'water',
+      desc: 'Expired flood relay message',
+      loc: 'Ward 3',
+      ts: new Date(Date.now() - 86400000).toISOString(),
+      expiresAt: new Date(Date.now() - 60000).toISOString(),
+      channel: 'ble_gatt',
+    };
+    const expiredRes = await volunteer.agent
+      .post('/api/relay/validate')
+      .set('X-CSRF-Token', volunteer.csrfToken)
+      .send({ payload: expiredPayload });
+    assert.equal(expiredRes.status, 410);
+    assert.equal(expiredRes.body.code, 'RELAY_EXPIRED');
   });
 
-  it('synchronizes valid offline QR batches, prevents duplicates, and detects conflicts', async () => {
+  it('synchronizes valid offline relay batches, prevents duplicates, and detects conflicts', async () => {
     const volunteer = await createAuthenticatedAgent(app, {
       role: 'volunteer',
       email: 'syncvol@example.com',
@@ -55,12 +73,14 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
 
     const requestId = uuidv4();
     const ts = new Date().toISOString();
-    const checksum = computeQrChecksum({
-      v: 1,
-      id: requestId,
-      cat: 'food',
-      loc: 'East School Shelter',
-      ts,
+    const hops = [{ d: 'SB-DEV01', t: ts, ch: 'ble_gatt' }];
+    const checksum = computeRelayChecksum({
+      v: 2,
+      incidentId: requestId,
+      category: 'food',
+      approximateLocation: 'East School Shelter',
+      timestamp: ts,
+      hops,
     });
 
     const batchItem = {
@@ -69,8 +89,10 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
       description: '20 people need dry food rations at shelter.',
       approximateLocation: 'East School Shelter',
       offlineCreatedAt: ts,
-      qrPayloadVersion: 1,
-      source: 'qr_import',
+      payloadVersion: 2,
+      source: 'device_relay',
+      channel: 'ble_gatt',
+      hops,
       checksum,
     };
 
@@ -81,6 +103,10 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
       .send({ items: [batchItem] });
     assert.equal(sync1.status, 200);
     assert.equal(sync1.body.data.summary.synced, 1);
+
+    const loggedRelay = await RelayMessage.findOne({ incidentId: requestId }).lean();
+    assert.equal(loggedRelay.channel, 'ble_gatt');
+    assert.equal(loggedRelay.status, 'synced');
 
     // Duplicate sync detected cleanly
     const sync2 = await volunteer.agent
@@ -126,7 +152,7 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
     assert.equal(syncBadChecksum.body.data.summary.failed, 1);
   });
 
-  it('validates and syncs multi-hop v2 QR relay payloads while requiring coordinator verification', async () => {
+  it('validates and syncs multi-hop BLE/Wi-Fi Direct relay payloads while requiring coordinator verification', async () => {
     const volunteer = await createAuthenticatedAgent(app, {
       role: 'volunteer',
       email: 'multihop@example.com',
@@ -136,21 +162,21 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
     const requestId = uuidv4();
     const ts = new Date().toISOString();
     const hops = [
-      { d: 'SB-DEVA01', t: ts },
-      { d: 'SB-DEVB02', t: new Date(Date.now() + 60000).toISOString() },
-      { d: 'SB-DEVC03', t: new Date(Date.now() + 120000).toISOString() },
+      { d: 'SB-DEVA01', t: ts, ch: 'ble_gatt' },
+      { d: 'SB-DEVB02', t: new Date(Date.now() + 60000).toISOString(), ch: 'wifi_direct' },
+      { d: 'SB-DEVC03', t: new Date(Date.now() + 120000).toISOString(), ch: 'shelter_gateway' },
     ];
-    const checksum = computeQrChecksum({
+    const checksum = computeRelayChecksum({
       v: 2,
-      id: requestId,
-      cat: 'medical',
-      loc: 'Riverbank Ward 12',
-      ts,
+      incidentId: requestId,
+      category: 'medical',
+      approximateLocation: 'Riverbank Ward 12',
+      timestamp: ts,
       hops,
     });
 
-    const qrRes = await volunteer.agent
-      .post('/api/qr/validate')
+    const relayRes = await volunteer.agent
+      .post('/api/relay/validate')
       .set('X-CSRF-Token', volunteer.csrfToken)
       .send({
         payload: {
@@ -160,13 +186,13 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
           desc: 'Need insulin and bandages after road cut-off.',
           loc: 'Riverbank Ward 12',
           ts,
-          origin: 'offline_qr',
+          channel: 'wifi_direct',
           hops,
           checksum,
         },
       });
-    assert.equal(qrRes.status, 200);
-    assert.equal(qrRes.body.data.payload.requiresCoordinatorVerification, true);
+    assert.equal(relayRes.status, 200);
+    assert.equal(relayRes.body.data.payload.requiresCoordinatorVerification, true);
 
     const syncRes = await volunteer.agent
       .post('/api/sync/batch')
@@ -179,8 +205,9 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
             description: 'Need insulin and bandages after road cut-off.',
             approximateLocation: 'Riverbank Ward 12',
             offlineCreatedAt: ts,
-            qrPayloadVersion: 2,
-            source: 'qr_import',
+            payloadVersion: 2,
+            source: 'device_relay',
+            channel: 'shelter_gateway',
             hops,
             checksum,
           },
@@ -189,11 +216,12 @@ describe('Offline QR Validation & Cloud Synchronization', () => {
     assert.equal(syncRes.status, 200);
     assert.equal(syncRes.body.data.summary.synced, 1);
     assert.equal(syncRes.body.data.results[0].hopCount, 2);
+    assert.equal(syncRes.body.data.results[0].deliveryState, 'SYNCED_TO_SERVER');
 
     const stored = await EmergencyRequest.findOne({ requestId }).lean();
     assert.equal(stored.status, 'pending');
-    assert.equal(stored.verifiedUrgency, 'unreviewed');
-    assert.equal(stored.trustLevel, 'unverified_qr_relay');
+    assert.equal(stored.incidentState, 'UNVERIFIED');
+    assert.equal(stored.trustLevel, 'unverified_device_relay');
     assert.equal(stored.relayHistory.length, 3);
   });
 });

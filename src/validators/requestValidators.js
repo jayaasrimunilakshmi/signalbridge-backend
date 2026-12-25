@@ -1,6 +1,15 @@
 import { z } from 'zod';
+import { INCIDENT_STATES } from '../utils/incidentStateMapper.js';
 
-export const CATEGORY_ENUM = z.enum(['food', 'water', 'shelter', 'medical', 'other']);
+export const CATEGORY_ENUM = z.enum([
+  'food',
+  'water',
+  'shelter',
+  'medical',
+  'rescue',
+  'police',
+  'other',
+]);
 export const URGENCY_ENUM = z.enum(['low', 'medium', 'high', 'critical']);
 export const REQUEST_STATUS_ENUM = z.enum([
   'pending',
@@ -21,12 +30,15 @@ export const coordinatesSchema = z
 
 export const createRequestSchema = z.object({
   requestId: z.string().uuid().optional(),
+  citizenIdentifier: z.string().trim().max(100).optional(),
   category: CATEGORY_ENUM,
   description: z.string().trim().min(5, 'Please provide more detail (min 5 characters).').max(1200),
   approximateLocation: z.string().trim().min(2, 'Approximate location is required.').max(200),
   coordinates: coordinatesSchema,
+  priority: URGENCY_ENUM.optional(),
   offlineOrigin: z.boolean().optional().default(false),
   offlineCreatedAt: z.string().datetime({ offset: true }).optional(),
+  expiresAt: z.string().datetime({ offset: true }).optional(),
 });
 
 export const updateRequestSchema = z.object({
@@ -47,10 +59,12 @@ export const listRequestsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
   category: CATEGORY_ENUM.optional(),
   status: REQUEST_STATUS_ENUM.optional(),
+  incidentState: z.enum(INCIDENT_STATES).optional(),
   urgency: z.enum(['unreviewed', 'low', 'medium', 'high', 'critical']).optional(),
+  location: z.string().trim().max(120).optional(),
   offlineOnly: z.enum(['true', 'false']).optional(),
   search: z.string().trim().max(100).optional(),
-  sortBy: z.enum(['createdAt', 'updatedAt', 'verifiedUrgency', 'status']).default('createdAt'),
+  sortBy: z.enum(['createdAt', 'updatedAt', 'verifiedUrgency', 'status', 'priority']).default('createdAt'),
   sortOrder: z.enum(['asc', 'desc']).default('desc'),
 });
 

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { coordinatesSchema } from './requestValidators.js';
 
 const strongPassword = z
   .string()
@@ -16,14 +17,19 @@ export const registerSchema = z
     password: strongPassword,
     confirmPassword: z.string(),
     preferredLanguage: z.enum(['en', 'ta']).default('en'),
-    role: z.enum(['citizen', 'volunteer'], {
-      errorMap: () => ({ message: 'Role must be either citizen or volunteer.' }),
+    role: z.enum(['citizen', 'volunteer', 'police', 'ambulance', 'rescue'], {
+      errorMap: () => ({
+        message: 'Role must be citizen, volunteer, police, ambulance, or rescue.',
+      }),
     }),
     acceptedTerms: z.literal(true, {
       errorMap: () => ({ message: 'You must accept the terms and privacy notice.' }),
     }),
     serviceArea: z.string().trim().max(120).optional().default(''),
+    department: z.string().trim().max(120).optional().default(''),
+    badgeReference: z.string().trim().max(80).optional().default(''),
     volunteerSkills: z.array(z.string().trim().max(60)).max(15).optional().default([]),
+    trainingCertifications: z.array(z.string().trim().max(60)).max(15).optional().default([]),
   })
   .refine((data) => data.password === data.confirmPassword, {
     message: 'Passwords do not match.',
@@ -64,7 +70,10 @@ export const updateProfileSchema = z.object({
   preferredLanguage: z.enum(['en', 'ta']).optional(),
   volunteerAvailability: z.enum(['available', 'busy', 'offline']).optional(),
   volunteerSkills: z.array(z.string().trim().max(60)).max(15).optional(),
+  trainingCertifications: z.array(z.string().trim().max(60)).max(15).optional(),
   serviceArea: z.string().trim().max(120).optional(),
+  department: z.string().trim().max(120).optional(),
+  lastKnownCoordinates: coordinatesSchema,
 });
 
 export const changePasswordSchema = z

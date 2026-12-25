@@ -30,7 +30,7 @@ const userSchema = new mongoose.Schema(
     },
     role: {
       type: String,
-      enum: ['citizen', 'volunteer', 'admin'],
+      enum: ['citizen', 'volunteer', 'police', 'ambulance', 'rescue', 'admin'],
       default: 'citizen',
       index: true,
     },
@@ -54,8 +54,14 @@ const userSchema = new mongoose.Schema(
       type: Date,
       default: Date.now,
     },
-    // Volunteer-specific fields
+    // Volunteer & Multi-Responder verification/skill metadata
     volunteerStatus: {
+      type: String,
+      enum: ['none', 'pending', 'verified', 'rejected'],
+      default: 'none',
+      index: true,
+    },
+    responderVerificationStatus: {
       type: String,
       enum: ['none', 'pending', 'verified', 'rejected'],
       default: 'none',
@@ -65,16 +71,48 @@ const userSchema = new mongoose.Schema(
       type: [String],
       default: [],
     },
+    trainingCertifications: {
+      type: [String],
+      default: [],
+    },
+    department: {
+      type: String,
+      trim: true,
+      maxlength: 120,
+      default: '',
+    },
+    badgeReference: {
+      type: String,
+      trim: true,
+      maxlength: 80,
+      default: '',
+    },
     volunteerAvailability: {
       type: String,
       enum: ['available', 'busy', 'offline'],
       default: 'offline',
+    },
+    connectivityStatus: {
+      type: String,
+      enum: ['online', 'offline', 'unconfirmed'],
+      default: 'offline',
+      index: true,
+    },
+    lastCheckInAt: {
+      type: Date,
     },
     serviceArea: {
       type: String,
       trim: true,
       maxlength: 120,
       default: '',
+    },
+    lastKnownCoordinates: {
+      lat: { type: Number, min: -90, max: 90 },
+      lng: { type: Number, min: -180, max: 180 },
+    },
+    locationSharedAt: {
+      type: Date,
     },
     // Security & Token Management (stored as SHA-256 hashes)
     emailVerificationTokenHash: {
@@ -111,8 +149,26 @@ const userSchema = new mongoose.Schema(
   }
 );
 
+userSchema.pre('validate', function syncResponderFields(next) {
+  if (this.role === 'volunteer') {
+    if (this.responderVerificationStatus === 'none' && this.volunteerStatus !== 'none') {
+      this.responderVerificationStatus = this.volunteerStatus;
+    } else if (this.isModified('responderVerificationStatus')) {
+      this.volunteerStatus = this.responderVerificationStatus;
+    } else if (this.isModified('volunteerStatus')) {
+      this.responderVerificationStatus = this.volunteerStatus;
+    }
+  } else if (['police', 'ambulance', 'rescue'].includes(this.role)) {
+    if (!this.responderVerificationStatus || this.responderVerificationStatus === 'none') {
+      this.responderVerificationStatus = 'pending';
+    }
+  }
+  next();
+});
+
 userSchema.index({ role: 1, accountStatus: 1 });
 userSchema.index({ role: 1, volunteerStatus: 1, volunteerAvailability: 1 });
+userSchema.index({ role: 1, responderVerificationStatus: 1, volunteerAvailability: 1 });
 
 userSchema.methods.toSafeJSON = function toSafeJSON() {
   return {
@@ -125,9 +181,17 @@ userSchema.methods.toSafeJSON = function toSafeJSON() {
     accountStatus: this.accountStatus,
     preferredLanguage: this.preferredLanguage,
     volunteerStatus: this.volunteerStatus,
-    volunteerSkills: this.volunteerSkills,
+    responderVerificationStatus: this.responderVerificationStatus,
+    volunteerSkills: this.volunteerSkills || [],
+    trainingCertifications: this.trainingCertifications || [],
+    department: this.department || '',
+    badgeReference: this.badgeReference || '',
     volunteerAvailability: this.volunteerAvailability,
-    serviceArea: this.serviceArea,
+    connectivityStatus: this.connectivityStatus || 'offline',
+    lastCheckInAt: this.lastCheckInAt || null,
+    serviceArea: this.serviceArea || '',
+    lastKnownCoordinates: this.lastKnownCoordinates || null,
+    locationSharedAt: this.locationSharedAt || null,
     createdAt: this.createdAt,
     updatedAt: this.updatedAt,
   };

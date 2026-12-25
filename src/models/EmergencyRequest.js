@@ -1,4 +1,9 @@
 import mongoose from 'mongoose';
+import {
+  DELIVERY_STATES,
+  INCIDENT_STATES,
+  LEGACY_STATUSES,
+} from '../utils/incidentStateMapper.js';
 
 const attachmentSchema = new mongoose.Schema(
   {
@@ -12,6 +17,49 @@ const attachmentSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const relayEntrySchema = new mongoose.Schema(
+  {
+    deviceAlias: { type: String, trim: true, maxlength: 60 },
+    channel: {
+      type: String,
+      enum: ['internet', 'local_offline', 'ble_gatt', 'wifi_direct', 'shelter_gateway', 'broadcast'],
+      default: 'local_offline',
+    },
+    relayedAt: { type: Date, default: Date.now },
+    hopNumber: { type: Number, min: 1 },
+    acknowledgedByDevice: { type: Boolean, default: false },
+  },
+  { _id: false }
+);
+
+const acknowledgementEntrySchema = new mongoose.Schema(
+  {
+    actorId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: false },
+    actorName: { type: String, default: '' },
+    actorRole: { type: String, default: '' },
+    action: {
+      type: String,
+      enum: [
+        'notified',
+        'received',
+        'acknowledged',
+        'accepted',
+        'started',
+        'backup_requested',
+        'unavailable',
+        'escalated',
+        'connectivity_lost',
+        'resolved_confirmed',
+        'cancelled',
+      ],
+      required: true,
+    },
+    timestamp: { type: Date, default: Date.now },
+    notes: { type: String, trim: true, maxlength: 400, default: '' },
+  },
+  { _id: false }
+);
+
 const emergencyRequestSchema = new mongoose.Schema(
   {
     requestId: {
@@ -19,6 +67,16 @@ const emergencyRequestSchema = new mongoose.Schema(
       required: true,
       unique: true,
       index: true,
+    },
+    incidentId: {
+      type: String,
+      index: true,
+    },
+    citizenIdentifier: {
+      type: String,
+      trim: true,
+      maxlength: 100,
+      default: '',
     },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
@@ -33,7 +91,7 @@ const emergencyRequestSchema = new mongoose.Schema(
     },
     category: {
       type: String,
-      enum: ['food', 'water', 'shelter', 'medical', 'other'],
+      enum: ['food', 'water', 'shelter', 'medical', 'rescue', 'police', 'other'],
       required: true,
       index: true,
     },
@@ -56,10 +114,19 @@ const emergencyRequestSchema = new mongoose.Schema(
       lat: { type: Number, min: -90, max: 90 },
       lng: { type: Number, min: -180, max: 180 },
     },
+    priority: {
+      type: String,
+      enum: ['low', 'medium', 'high', 'critical'],
+      default: 'medium',
+      index: true,
+    },
     urgencySuggestion: {
       level: { type: String, enum: ['low', 'medium', 'high', 'critical'], default: 'medium' },
       confidence: { type: Number, min: 0, max: 1, default: 0 },
-      categorySuggestion: { type: String, enum: ['food', 'water', 'shelter', 'medical', 'other'] },
+      categorySuggestion: {
+        type: String,
+        enum: ['food', 'water', 'shelter', 'medical', 'rescue', 'police', 'other'],
+      },
       suggestedResources: { type: [String], default: [] },
       summary: { type: String, default: '' },
       reasoning: { type: String, default: '' },
@@ -85,8 +152,20 @@ const emergencyRequestSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['pending', 'verified', 'assigned', 'in_progress', 'completed', 'cancelled', 'rejected'],
+      enum: LEGACY_STATUSES,
       default: 'pending',
+      index: true,
+    },
+    incidentState: {
+      type: String,
+      enum: INCIDENT_STATES,
+      default: 'PENDING',
+      index: true,
+    },
+    deliveryState: {
+      type: String,
+      enum: DELIVERY_STATES,
+      default: 'SYNCED_TO_SERVER',
       index: true,
     },
     offlineOrigin: {
@@ -106,20 +185,20 @@ const emergencyRequestSchema = new mongoose.Schema(
     syncedAt: {
       type: Date,
     },
-    qrPayloadVersion: {
+    expiresAt: {
+      type: Date,
+    },
+    payloadVersion: {
       type: Number,
-      default: 1,
+      default: 2,
     },
     relayHistory: {
-      type: [
-        {
-          deviceAlias: { type: String, trim: true, maxlength: 40 },
-          relayedAt: { type: Date },
-          hopNumber: { type: Number, min: 1 },
-        },
-      ],
+      type: [relayEntrySchema],
       default: [],
-      _id: false,
+    },
+    acknowledgementHistory: {
+      type: [acknowledgementEntrySchema],
+      default: [],
     },
     hopCount: {
       type: Number,
@@ -128,8 +207,58 @@ const emergencyRequestSchema = new mongoose.Schema(
     },
     trustLevel: {
       type: String,
-      enum: ['authenticated_user', 'unverified_qr_relay'],
+      enum: [
+        'authenticated_user',
+        'unverified_device_relay',
+        'shelter_gateway_relay',
+      ],
       default: 'authenticated_user',
+    },
+    primaryResponderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      index: true,
+    },
+    primaryResponderRole: {
+      type: String,
+      enum: ['', 'volunteer', 'police', 'ambulance', 'rescue'],
+      default: '',
+    },
+    backupResponderIds: {
+      type: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+      default: [],
+    },
+    responderConnectivityStatus: {
+      type: String,
+      enum: ['none', 'confirmed', 'unconfirmed'],
+      default: 'none',
+    },
+    ackDeadlineAt: {
+      type: Date,
+      index: true,
+    },
+    checkInDeadlineAt: {
+      type: Date,
+      index: true,
+    },
+    escalationTimerMinutes: {
+      type: Number,
+      default: 10,
+      min: 1,
+      max: 240,
+    },
+    escalationCount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    escalatedAt: {
+      type: Date,
+    },
+    escalationReasons: {
+      type: [String],
+      default: [],
     },
     verificationNotes: {
       type: String,
@@ -143,6 +272,12 @@ const emergencyRequestSchema = new mongoose.Schema(
     verifiedAt: {
       type: Date,
     },
+    resolvedConfirmedBy: {
+      userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      role: { type: String, default: '' },
+      confirmedAt: { type: Date },
+      notes: { type: String, default: '' },
+    },
     attachments: {
       type: [attachmentSchema],
       default: [],
@@ -153,9 +288,28 @@ const emergencyRequestSchema = new mongoose.Schema(
   }
 );
 
+emergencyRequestSchema.pre('validate', function syncIdsAndPriority(next) {
+  if (this.requestId && !this.incidentId) {
+    this.incidentId = this.requestId;
+  } else if (this.incidentId && !this.requestId) {
+    this.requestId = this.incidentId;
+  }
+  if (!this.citizenIdentifier && this.createdBy) {
+    this.citizenIdentifier = this.createdBy.toString();
+  }
+  if (this.verifiedUrgency && this.verifiedUrgency !== 'unreviewed') {
+    this.priority = this.verifiedUrgency;
+  } else if (this.urgencySuggestion?.level) {
+    this.priority = this.urgencySuggestion.level;
+  }
+  next();
+});
+
 emergencyRequestSchema.index({ status: 1, verifiedUrgency: 1, createdAt: -1 });
+emergencyRequestSchema.index({ incidentState: 1, priority: 1, createdAt: -1 });
 emergencyRequestSchema.index({ category: 1, status: 1 });
 emergencyRequestSchema.index({ offlineOrigin: 1, syncStatus: 1 });
 emergencyRequestSchema.index({ createdBy: 1, createdAt: -1 });
+emergencyRequestSchema.index({ primaryResponderId: 1, incidentState: 1 });
 
 export const EmergencyRequest = mongoose.model('EmergencyRequest', emergencyRequestSchema);

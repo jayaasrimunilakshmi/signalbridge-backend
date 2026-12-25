@@ -3,34 +3,50 @@ import { Assignment } from '../models/Assignment.js';
 import { Resource } from '../models/Resource.js';
 import { EmergencyRequest } from '../models/EmergencyRequest.js';
 import { EmergencyAlert } from '../models/EmergencyAlert.js';
+import { Notification } from '../models/Notification.js';
 import { AppError, asyncHandler } from '../utils/AppError.js';
 import { recordActivity } from '../utils/auditLogger.js';
 import { getSmartDispatchRecommendations } from '../volunteer-dispatch/volunteerMatcher.js';
 
+const RESPONDER_ROLES = ['volunteer', 'police', 'ambulance', 'rescue'];
+
 export const listVolunteersAdmin = asyncHandler(async (req, res) => {
-  const filter = { role: 'volunteer' };
+  const filter = { role: req.query.role && RESPONDER_ROLES.includes(req.query.role) ? req.query.role : { $in: RESPONDER_ROLES } };
+  if (req.query.role === undefined) {
+    filter.role = { $in: RESPONDER_ROLES };
+  }
   if (
     req.query.volunteerStatus &&
     ['none', 'pending', 'verified', 'rejected'].includes(req.query.volunteerStatus)
   ) {
-    filter.volunteerStatus = req.query.volunteerStatus;
+    filter.$or = [
+      { volunteerStatus: req.query.volunteerStatus },
+      { responderVerificationStatus: req.query.volunteerStatus },
+    ];
   }
 
-  const volunteers = await User.find(filter).sort({ createdAt: -1 }).lean();
+  const responders = await User.find(filter).sort({ createdAt: -1 }).lean();
 
   res.status(200).json({
     success: true,
     data: {
-      items: volunteers.map((v) => ({
+      items: responders.map((v) => ({
         id: v._id.toString(),
         name: v.name,
         email: v.email,
         phone: v.phone || '',
+        role: v.role,
+        department: v.department || '',
+        badgeReference: v.badgeReference || '',
         isEmailVerified: v.isEmailVerified,
         accountStatus: v.accountStatus,
         volunteerStatus: v.volunteerStatus,
+        responderVerificationStatus: v.responderVerificationStatus || v.volunteerStatus,
         volunteerSkills: v.volunteerSkills || [],
+        trainingCertifications: v.trainingCertifications || [],
         volunteerAvailability: v.volunteerAvailability,
+        connectivityStatus: v.connectivityStatus || 'offline',
+        lastKnownCoordinates: v.lastKnownCoordinates || null,
         serviceArea: v.serviceArea || '',
         createdAt: v.createdAt,
       })),
@@ -39,37 +55,45 @@ export const listVolunteersAdmin = asyncHandler(async (req, res) => {
 });
 
 export const verifyVolunteerAdmin = asyncHandler(async (req, res) => {
-  const volunteer = await User.findOne({ _id: req.params.id, role: 'volunteer' });
-  if (!volunteer) {
-    throw new AppError('Volunteer account not found.', 404, 'VOLUNTEER_NOT_FOUND');
+  const responder = await User.findOne({ _id: req.params.id, role: { $in: RESPONDER_ROLES } });
+  if (!responder) {
+    throw new AppError('Responder or volunteer account not found.', 404, 'VOLUNTEER_NOT_FOUND');
   }
 
-  volunteer.volunteerStatus = req.body.volunteerStatus;
-  await volunteer.save();
+  const nextStatus = req.body.volunteerStatus;
+  if (responder.role === 'volunteer') {
+    responder.volunteerStatus = nextStatus;
+  }
+  responder.responderVerificationStatus = nextStatus;
+  await responder.save();
 
   await recordActivity({
     actorId: req.user._id,
     actorRole: req.user.role,
     action: 'VOLUNTEER_VERIFICATION_UPDATED',
     entityType: 'User',
-    entityId: volunteer._id.toString(),
-    metadata: { volunteerStatus: volunteer.volunteerStatus },
+    entityId: responder._id.toString(),
+    metadata: { role: responder.role, verificationStatus: nextStatus },
     ipAddress: req.ip,
   });
 
   res.status(200).json({
     success: true,
-    message: `Volunteer status updated to ${volunteer.volunteerStatus}.`,
-    data: { volunteer: volunteer.toSafeJSON() },
+    message: `Responder (${responder.role}) status updated to ${nextStatus}.`,
+    data: { volunteer: responder.toSafeJSON() },
   });
 });
 
 export const getPublicVolunteerSummary = asyncHandler(async (req, res) => {
   const [verifiedCount, availableCount] = await Promise.all([
-    User.countDocuments({ role: 'volunteer', volunteerStatus: 'verified', accountStatus: 'active' }),
     User.countDocuments({
-      role: 'volunteer',
-      volunteerStatus: 'verified',
+      role: { $in: RESPONDER_ROLES },
+      $or: [{ volunteerStatus: 'verified' }, { responderVerificationStatus: 'verified' }],
+      accountStatus: 'active',
+    }),
+    User.countDocuments({
+      role: { $in: RESPONDER_ROLES },
+      $or: [{ volunteerStatus: 'verified' }, { responderVerificationStatus: 'verified' }],
       accountStatus: 'active',
       volunteerAvailability: 'available',
     }),
@@ -95,28 +119,48 @@ export const getSmartDispatchHandler = asyncHandler(async (req, res) => {
 
 export const getVolunteerDashboardSummary = asyncHandler(async (req, res) => {
   const now = new Date();
-  const isVerified = req.user.volunteerStatus === 'verified';
+  const isVerified =
+    req.user.responderVerificationStatus === 'verified' ||
+    req.user.volunteerStatus === 'verified';
 
-  const [assignments, myResources, activeAlerts, availableVerifiedCount] = await Promise.all([
-    Assignment.find({ volunteerId: req.user._id })
-      .populate('requestRef', 'requestId category description approximateLocation status verifiedUrgency offlineOrigin createdAt')
-      .populate('coordinatorId', 'name')
-      .sort({ assignedAt: -1 })
-      .lean(),
-    Resource.find({ providerId: req.user._id })
-      .sort({ updatedAt: -1 })
-      .lean(),
-    EmergencyAlert.find({ isActive: true, expiresAt: { $gt: now } })
-      .select('alertId title message severity zone category expiresAt')
-      .sort({ createdAt: -1 })
-      .limit(5)
-      .lean(),
-    isVerified ? EmergencyRequest.countDocuments({ status: 'verified' }) : Promise.resolve(0),
-  ]);
+  const [assignments, myResources, activeAlerts, incomingVerifiedRequests, notifications] =
+    await Promise.all([
+      Assignment.find({ volunteerId: req.user._id })
+        .populate(
+          'requestRef',
+          'requestId category description approximateLocation coordinates priority status incidentState deliveryState verifiedUrgency offlineOrigin createdAt'
+        )
+        .populate('coordinatorId', 'name role')
+        .sort({ assignedAt: -1 })
+        .lean(),
+      Resource.find({ providerId: req.user._id }).sort({ updatedAt: -1 }).lean(),
+      EmergencyAlert.find({ isActive: true, expiresAt: { $gt: now } })
+        .select('alertId title message severity zone category expiresAt')
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean(),
+      isVerified
+        ? EmergencyRequest.find({
+            status: { $in: ['pending', 'verified'] },
+            primaryResponderId: null,
+            incidentState: { $ne: 'CANCELLED' },
+          })
+            .select(
+              'requestId category description approximateLocation coordinates priority status incidentState verifiedUrgency escalationCount createdAt'
+            )
+            .sort({ createdAt: -1 })
+            .limit(15)
+            .lean()
+        : Promise.resolve([]),
+      Notification.find({ recipientId: req.user._id })
+        .sort({ createdAt: -1 })
+        .limit(15)
+        .lean(),
+    ]);
 
   const pendingTasks = assignments.filter((a) => a.assignmentStatus === 'assigned').length;
   const activeTasks = assignments.filter((a) =>
-    ['accepted', 'in_progress'].includes(a.assignmentStatus)
+    ['accepted', 'acknowledged', 'in_progress'].includes(a.assignmentStatus)
   ).length;
   const completedTasks = assignments.filter((a) => a.assignmentStatus === 'completed').length;
 
@@ -128,16 +172,23 @@ export const getVolunteerDashboardSummary = asyncHandler(async (req, res) => {
         pendingTasks,
         activeTasks,
         completedTasks,
-        availableVerifiedRequests: availableVerifiedCount,
+        availableVerifiedRequests: incomingVerifiedRequests.length,
         resourceContributions: myResources.length,
         approvedResourceContributions: myResources.filter((r) => r.verificationStatus === 'approved').length,
+        unreadNotifications: notifications.filter((n) => n.deliveryStatus !== 'acknowledged').length,
       },
-      recentAssignments: assignments.slice(0, 6),
+      recentAssignments: assignments.slice(0, 8),
+      incomingIncidents: incomingVerifiedRequests,
       taskHistory: assignments
-        .filter((a) => ['completed', 'declined', 'cancelled'].includes(a.assignmentStatus))
-        .slice(0, 5),
+        .filter((a) =>
+          ['completed', 'declined', 'cancelled', 'unable_to_continue', 'escalated'].includes(
+            a.assignmentStatus
+          )
+        )
+        .slice(0, 8),
       myResources: myResources.slice(0, 5),
       activeAlerts,
+      notifications,
     },
   });
 });

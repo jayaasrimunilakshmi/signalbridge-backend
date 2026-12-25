@@ -3,6 +3,7 @@ import { Resource } from '../models/Resource.js';
 import { User } from '../models/User.js';
 import { Assignment } from '../models/Assignment.js';
 import { ActivityLog } from '../models/ActivityLog.js';
+import { Notification } from '../models/Notification.js';
 import { getAwsStatus } from '../config/aws.js';
 import { asyncHandler } from '../utils/AppError.js';
 import { generateDemandPredictions } from '../predictions/demandForecaster.js';
@@ -59,6 +60,9 @@ export const getAdminAnalytics = asyncHandler(async (req, res) => {
     dailySeriesRaw,
     resourcePreview,
     volunteerPerfRaw,
+    escalatedCount,
+    responderCountsRaw,
+    notificationAckCount,
   ] = await Promise.all([
     EmergencyRequest.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
     EmergencyRequest.aggregate([{ $group: { _id: '$category', count: { $sum: 1 } } }]),
@@ -86,7 +90,7 @@ export const getAdminAnalytics = asyncHandler(async (req, res) => {
     Resource.countDocuments({ verificationStatus: 'pending' }),
     EmergencyRequest.find({})
       .select(
-        'requestId category description approximateLocation coordinates status verifiedUrgency urgencySuggestion offlineOrigin syncStatus hopCount createdAt'
+        'requestId incidentId category description approximateLocation coordinates status incidentState deliveryState priority verifiedUrgency urgencySuggestion offlineOrigin syncStatus hopCount escalationCount responderConnectivityStatus primaryResponderRole createdAt'
       )
       .sort({ createdAt: -1 })
       .limit(100)
@@ -135,6 +139,18 @@ export const getAdminAnalytics = asyncHandler(async (req, res) => {
         },
       },
     ]),
+    EmergencyRequest.countDocuments({ incidentState: 'ESCALATED' }),
+    User.aggregate([
+      {
+        $match: {
+          role: { $in: ['volunteer', 'police', 'ambulance', 'rescue'] },
+          accountStatus: 'active',
+          responderVerificationStatus: 'verified',
+        },
+      },
+      { $group: { _id: '$role', count: { $sum: 1 } } },
+    ]),
+    Notification.countDocuments({ deliveryStatus: 'acknowledged' }),
   ]);
 
   const toMap = (arr) =>
@@ -185,12 +201,15 @@ export const getAdminAnalytics = asyncHandler(async (req, res) => {
         criticalRequests: byUrgency.critical || 0,
         pendingRequests: byStatus.pending || 0,
         assignedRequests: (byStatus.assigned || 0) + (byStatus.in_progress || 0),
+        escalatedRequests: escalatedCount || 0,
         completedRequests: byStatus.completed || 0,
         offlineRequests: offlineCount,
         offlineSyncedRequests: offlineSyncedCount,
         totalUsers,
         activeVolunteers,
         verifiedVolunteers,
+        responderBreakdown: toMap(responderCountsRaw),
+        notificationsAcknowledged: notificationAckCount || 0,
         availableResources: availableResourcesCount,
         pendingVolunteers,
         pendingResources,

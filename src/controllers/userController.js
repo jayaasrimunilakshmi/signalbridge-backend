@@ -20,16 +20,27 @@ export const updateProfile = asyncHandler(async (req, res) => {
   if (updates.phone !== undefined) user.phone = updates.phone;
   if (updates.preferredLanguage !== undefined) user.preferredLanguage = updates.preferredLanguage;
 
-  if (user.role === 'volunteer') {
+  if (['volunteer', 'police', 'ambulance', 'rescue'].includes(user.role)) {
     if (updates.volunteerAvailability !== undefined) {
       user.volunteerAvailability = updates.volunteerAvailability;
     }
     if (updates.volunteerSkills !== undefined) {
       user.volunteerSkills = updates.volunteerSkills;
     }
+    if (updates.trainingCertifications !== undefined) {
+      user.trainingCertifications = updates.trainingCertifications;
+    }
     if (updates.serviceArea !== undefined) {
       user.serviceArea = updates.serviceArea;
     }
+    if (updates.department !== undefined) {
+      user.department = updates.department;
+    }
+    if (updates.lastKnownCoordinates !== undefined) {
+      user.lastKnownCoordinates = updates.lastKnownCoordinates;
+      user.locationSharedAt = new Date();
+    }
+    user.lastCheckInAt = new Date();
   }
 
   await user.save();

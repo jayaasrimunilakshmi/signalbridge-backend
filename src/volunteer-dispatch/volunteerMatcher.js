@@ -6,7 +6,9 @@ const CATEGORY_SKILL_HINTS = {
   medical: ['first aid', 'medical', 'nurse', 'doctor', 'paramedic', 'trauma', 'health'],
   water: ['water', 'logistics', 'distribution', 'supply', 'driver'],
   food: ['food', 'cooking', 'ration', 'distribution', 'supply'],
-  shelter: ['rescue', 'boat', 'shelter', 'evacuation', 'camp', 'carpentry'],
+  shelter: ['shelter', 'camp', 'carpentry', 'logistics'],
+  rescue: ['rescue', 'boat', 'swift_water_rescue', 'evacuation', 'first aid'],
+  police: ['police', 'patrol', 'security', 'traffic', 'coordination'],
   other: ['coordination', 'communication', 'rescue', 'logistics'],
 };
 
@@ -33,17 +35,20 @@ export async function getSmartDispatchRecommendations(targetRequestId = null) {
       process.env.AWS_SECRET_ACCESS_KEY
   );
 
-  const [openRequests, verifiedVolunteers, activeAssignments] = await Promise.all([
+  const [openRequests, verifiedResponders, activeAssignments] = await Promise.all([
     EmergencyRequest.find({ status: { $in: ['pending', 'verified'] } })
       .sort({ createdAt: -1 })
       .limit(40)
       .lean(),
     User.find({
-      role: 'volunteer',
+      role: { $in: ['volunteer', 'police', 'ambulance', 'rescue'] },
       accountStatus: 'active',
-      volunteerStatus: 'verified',
+      $or: [
+        { responderVerificationStatus: 'verified' },
+        { volunteerStatus: 'verified' },
+      ],
     })
-      .select('name email phone volunteerSkills volunteerAvailability serviceArea')
+      .select('name role department email phone volunteerSkills trainingCertifications volunteerAvailability serviceArea connectivityStatus')
       .lean(),
     Assignment.find({
       assignmentStatus: { $in: ['assigned', 'accepted', 'in_progress'] },
@@ -65,10 +70,10 @@ export async function getSmartDispatchRecommendations(targetRequestId = null) {
   if (selectedRequest) {
     const skillHints = CATEGORY_SKILL_HINTS[selectedRequest.category] || [];
 
-    recommendations = verifiedVolunteers
+    recommendations = verifiedResponders
       .map((vol) => {
-        let score = 20; // Base for verified active volunteer
-        const reasons = ['Coordinator-verified active volunteer'];
+        let score = 20; // Base for verified active responder
+        const reasons = [`Coordinator-verified active ${vol.role}`];
 
         if (vol.volunteerAvailability === 'available') {
           score += 35;
@@ -80,7 +85,9 @@ export async function getSmartDispatchRecommendations(targetRequestId = null) {
           reasons.push('Currently offline');
         }
 
-        const skills = (vol.volunteerSkills || []).map((s) => s.toLowerCase());
+        const skills = [...(vol.volunteerSkills || []), ...(vol.trainingCertifications || [])].map((s) =>
+          s.toLowerCase()
+        );
         const matchedSkills = skills.filter((s) =>
           skillHints.some((hint) => s.includes(hint) || hint.includes(s))
         );
@@ -107,9 +114,13 @@ export async function getSmartDispatchRecommendations(targetRequestId = null) {
         return {
           volunteerId: vol._id.toString(),
           name: vol.name,
+          role: vol.role,
+          department: vol.department || '',
           availability: vol.volunteerAvailability,
+          connectivityStatus: vol.connectivityStatus || 'offline',
           serviceArea: vol.serviceArea || 'General Zone',
           skills: vol.volunteerSkills || [],
+          trainingCertifications: vol.trainingCertifications || [],
           activeWorkload,
           estimatedDistanceKm: null, // Populated only when Amazon Location / coordinates are configured
           score,

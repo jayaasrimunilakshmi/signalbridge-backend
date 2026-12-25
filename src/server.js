@@ -1,8 +1,12 @@
 import 'dotenv/config';
+import http from 'node:http';
 import { connectDatabase, disconnectDatabase } from './config/database.js';
 import { createApp } from './app.js';
+import { attachSocketServer } from './services/socketService.js';
+import { scanAndEscalateOverdueIncidents } from './services/escalationService.js';
 
 const PORT = Number(process.env.PORT) || 5000;
+const ESCALATION_SWEEP_MS = Number(process.env.ESCALATION_SWEEP_MS) || 60000;
 
 async function start() {
   if (!process.env.JWT_SECRET) {
@@ -11,13 +15,21 @@ async function start() {
 
   await connectDatabase();
   const app = createApp();
+  const server = http.createServer(app);
+  attachSocketServer(server);
 
-  const server = app.listen(PORT, () => {
-    console.log(`[SignalBridge API] Listening on port ${PORT} (${process.env.NODE_ENV || 'development'})`);
+  const sweepTimer = setInterval(() => {
+    scanAndEscalateOverdueIncidents().catch(() => {});
+  }, ESCALATION_SWEEP_MS);
+  if (sweepTimer.unref) sweepTimer.unref();
+
+  server.listen(PORT, () => {
+    console.log(`[SignalBridge API] HTTP + Socket.IO listening on port ${PORT} (${process.env.NODE_ENV || 'development'})`);
   });
 
   const shutdown = async (signal) => {
     console.log(`[SignalBridge API] Received ${signal}, shutting down gracefully...`);
+    clearInterval(sweepTimer);
     server.close(async () => {
       await disconnectDatabase();
       process.exit(0);

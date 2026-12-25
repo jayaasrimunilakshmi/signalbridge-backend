@@ -41,6 +41,8 @@ export async function registerUser(input, ipAddress = '') {
   // Contest demo only: lets judges sign in without email (SES sandbox).
   const autoVerify = process.env.DEMO_AUTO_VERIFY === 'true';
 
+  const isResponder = ['volunteer', 'police', 'ambulance', 'rescue'].includes(input.role);
+
   const user = await User.create({
     name: input.name,
     email: input.email,
@@ -52,9 +54,14 @@ export async function registerUser(input, ipAddress = '') {
     preferredLanguage: input.preferredLanguage || 'en',
     acceptedTermsAt: new Date(),
     volunteerStatus: input.role === 'volunteer' ? 'pending' : 'none',
-    volunteerSkills: input.role === 'volunteer' ? input.volunteerSkills || [] : [],
+    responderVerificationStatus: isResponder ? 'pending' : 'none',
+    volunteerSkills: isResponder ? input.volunteerSkills || [] : [],
+    trainingCertifications: isResponder ? input.trainingCertifications || [] : [],
+    department: isResponder ? input.department || '' : '',
+    badgeReference: isResponder ? input.badgeReference || '' : '',
     volunteerAvailability: 'offline',
-    serviceArea: input.role === 'volunteer' ? input.serviceArea || '' : '',
+    connectivityStatus: 'offline',
+    serviceArea: isResponder ? input.serviceArea || '' : '',
     emailVerificationTokenHash: verificationTokenHash,
     emailVerificationExpires: new Date(Date.now() + VERIFICATION_TTL_MS),
   });

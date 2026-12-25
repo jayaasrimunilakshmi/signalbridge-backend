@@ -16,7 +16,7 @@ const router = Router();
 router.get('/public-summary', getPublicVolunteerSummary);
 
 router.use(authenticate);
-router.get('/dashboard', authorize('volunteer'), getVolunteerDashboardSummary);
+router.get('/dashboard', authorize('volunteer', 'police', 'ambulance', 'rescue'), getVolunteerDashboardSummary);
 router.get('/smart-dispatch', authorize('admin'), getSmartDispatchHandler);
 router.get('/', authorize('admin'), listVolunteersAdmin);
 router.patch(

@@ -3,6 +3,7 @@ import { EmergencyRequest } from '../models/EmergencyRequest.js';
 import { AppError, asyncHandler } from '../utils/AppError.js';
 import {
   cancelCitizenRequest,
+  confirmIncidentResolution,
   createEmergencyRequest,
   getCitizenDashboardSummary,
   getRequestById,
@@ -10,6 +11,7 @@ import {
   updateCitizenRequest,
   verifyEmergencyRequest,
 } from '../services/requestService.js';
+import { acceptIncidentAtomically, escalateIncident } from '../services/escalationService.js';
 import {
   createAttachmentDownloadUrl,
   createAttachmentUploadTarget,
@@ -18,6 +20,49 @@ import {
   validateAttachmentMetadata,
 } from '../services/awsS3Service.js';
 import { recordActivity } from '../utils/auditLogger.js';
+
+export const acceptIncidentHandler = asyncHandler(async (req, res) => {
+  const result = await acceptIncidentAtomically({
+    requestId: req.params.requestId,
+    responderUser: req.user,
+    notes: req.body?.notes || '',
+    ipAddress: req.ip,
+  });
+  res.status(200).json({
+    success: true,
+    message: 'Incident accepted cleanly as primary responder.',
+    data: result,
+  });
+});
+
+export const escalateIncidentHandler = asyncHandler(async (req, res) => {
+  const result = await escalateIncident({
+    requestId: req.params.requestId,
+    reason: req.body?.reason || 'Manually escalated by responder/coordinator',
+    actorUser: req.user,
+    markConnectivityUnconfirmed: Boolean(req.body?.markConnectivityUnconfirmed),
+    ipAddress: req.ip,
+  });
+  res.status(200).json({
+    success: true,
+    message: 'Incident escalated and eligible backups notified.',
+    data: result,
+  });
+});
+
+export const confirmResolvedHandler = asyncHandler(async (req, res) => {
+  const requestDoc = await confirmIncidentResolution(
+    req.params.requestId,
+    { notes: req.body?.notes || '' },
+    req.user,
+    req.ip
+  );
+  res.status(200).json({
+    success: true,
+    message: 'Emergency incident resolution confirmed.',
+    data: { request: requestDoc },
+  });
+});
 
 export const getCitizenSummary = asyncHandler(async (req, res) => {
   const summary = await getCitizenDashboardSummary(req.user);

@@ -25,14 +25,37 @@ const assignmentSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
+    responderRole: {
+      type: String,
+      enum: ['volunteer', 'police', 'ambulance', 'rescue'],
+      default: 'volunteer',
+      index: true,
+    },
+    assignmentType: {
+      type: String,
+      enum: ['primary', 'backup'],
+      default: 'primary',
+      index: true,
+    },
     coordinatorId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
-      required: true,
+      required: false,
     },
     assignmentStatus: {
       type: String,
-      enum: ['assigned', 'accepted', 'declined', 'in_progress', 'completed', 'cancelled'],
+      enum: [
+        'assigned',
+        'acknowledged',
+        'accepted',
+        'declined',
+        'in_progress',
+        'unable_to_continue',
+        'escalated',
+        'unconfirmed',
+        'completed',
+        'cancelled',
+      ],
       default: 'assigned',
       index: true,
     },
@@ -42,11 +65,29 @@ const assignmentSchema = new mongoose.Schema(
       maxlength: 600,
       default: '',
     },
+    unableReason: {
+      type: String,
+      trim: true,
+      maxlength: 400,
+      default: '',
+    },
     assignedAt: {
       type: Date,
       default: Date.now,
     },
+    acknowledgedAt: {
+      type: Date,
+    },
     acceptedAt: {
+      type: Date,
+    },
+    lastCheckInAt: {
+      type: Date,
+    },
+    checkInDeadlineAt: {
+      type: Date,
+    },
+    backupRequestedAt: {
       type: Date,
     },
     completedAt: {
@@ -59,6 +100,6 @@ const assignmentSchema = new mongoose.Schema(
 );
 
 assignmentSchema.index({ volunteerId: 1, assignmentStatus: 1, assignedAt: -1 });
-assignmentSchema.index({ requestRef: 1, assignmentStatus: 1 });
+assignmentSchema.index({ requestRef: 1, assignmentStatus: 1, assignmentType: 1 });
 
 export const Assignment = mongoose.model('Assignment', assignmentSchema);

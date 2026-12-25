@@ -16,7 +16,7 @@ const resourceSchema = new mongoose.Schema(
     },
     category: {
       type: String,
-      enum: ['food', 'water', 'shelter', 'medical', 'other'],
+      enum: ['food', 'water', 'shelter', 'medical', 'rescue', 'police', 'other'],
       required: true,
       index: true,
     },

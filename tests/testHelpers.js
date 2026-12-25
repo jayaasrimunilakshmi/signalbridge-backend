@@ -92,8 +92,16 @@ export async function createAuthenticatedAgent(app, { role = 'citizen', email, n
     const token = regRes.body?.data?.emailDelivery?.devVerificationToken;
     await agent.post('/api/auth/verify-email').send({ token });
 
-    if (role === 'volunteer' && verifiedVolunteer) {
-      await User.updateOne({ email }, { $set: { volunteerStatus: 'verified' } });
+    if (['volunteer', 'police', 'ambulance', 'rescue'].includes(role) && verifiedVolunteer) {
+      await User.updateOne(
+        { email },
+        {
+          $set: {
+            ...(role === 'volunteer' ? { volunteerStatus: 'verified' } : {}),
+            responderVerificationStatus: 'verified',
+          },
+        }
+      );
     }
   }
 

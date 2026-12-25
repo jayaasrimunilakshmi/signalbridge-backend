@@ -84,25 +84,32 @@ const CATEGORY_KEYWORDS = {
   ],
   water: ['தண்ணீர்', 'குடிநீர்', 'water', 'drinking', 'dehydration', 'purifier', 'tanker', 'thirsty', 'clean water'],
   food: ['உணவு', 'சாப்பாடு', 'பால்', 'அரிசி', 'food', 'rice', 'milk', 'baby formula', 'hungry', 'ration', 'meal', 'bread', 'biscuits'],
-  shelter: ['தங்குமிடம்', 'வெள்ளம்', 'வீடு', 'கூரை', 
-    'shelter',
-    'trapped',
-    'roof',
+  shelter: ['தங்குமிடம்', 'வீடு', 'கூரை', 'shelter', 'tent', 'blanket', 'camp', 'tarpaulin'],
+  rescue: [
+    'வெள்ளம்',
+    'சிக்கி',
+    'படகு',
+    'மீட்பு',
     'flooded',
+    'flood',
+    'trapped',
+    'drowning',
+    'boat',
     'evacuate',
-    'tent',
-    'blanket',
-    'house',
-    'camp',
-    'tarpaulin',
+    'landslide',
+    'collapse',
+    'roof',
   ],
+  police: ['காவல்', 'பாதுகாப்பு', 'police', 'assault', 'accident', 'traffic', 'missing', 'hazard', 'theft'],
 };
 
 const RESOURCE_RECOMMENDATIONS = {
   medical: ['First Aid Kit', 'Emergency Medical Team', 'Essential Medicines'],
   water: ['Clean Drinking Water', 'Water Purification Tablets'],
   food: ['Dry Rations / Ready Meals', 'Infant Nutrition Pack'],
-  shelter: ['Temporary Relief Shelter', 'Blankets & Dry Bedding', 'Rescue Boat / Evacuation'],
+  shelter: ['Temporary Relief Shelter', 'Blankets & Dry Bedding'],
+  rescue: ['Trained Flood Rescue Team', 'Rescue Boat / Evacuation Gear', 'Cordoned Safety Perimeter'],
+  police: ['Law Enforcement Patrol Dispatch', 'Zone Safety Clearance', 'Traffic Rerouting'],
   other: ['Flashlights & Power Bank', 'Hygiene & Sanitation Kit', 'Volunteer Assessment'],
 };
 
@@ -168,7 +175,7 @@ function runRuleBasedClassifier({ description, category, approximateLocation }) 
     }
   }
 
-  if (level === 'low' && (detectedCategory === 'medical' || detectedCategory === 'water')) {
+  if (level === 'low' && ['medical', 'rescue', 'police', 'water'].includes(detectedCategory)) {
     level = 'medium';
     explanationFactors.push({
       signal: 'Category Baseline Escalation',
@@ -462,10 +469,12 @@ export async function getAiIntelligenceOverview() {
       .sort({ createdAt: -1 })
       .limit(30)
       .lean(),
-    Promise.all(['food', 'water', 'shelter', 'medical', 'other'].map(async (cat) => ({
-      category: cat,
-      ...(await checkCategoryShortage(cat)),
-    }))),
+    Promise.all(
+      ['food', 'water', 'shelter', 'medical', 'rescue', 'police', 'other'].map(async (cat) => ({
+        category: cat,
+        ...(await checkCategoryShortage(cat)),
+      }))
+    ),
   ]);
 
   const priorityBreakdown = { critical: 0, high: 0, medium: 0, low: 0 };
