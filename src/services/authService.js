@@ -10,7 +10,11 @@ import {
   signAuthJwt,
 } from '../utils/crypto.js';
 import { recordActivity } from '../utils/auditLogger.js';
-import { sendPasswordResetEmail, sendVerificationEmail } from './emailService.js';
+import {
+  getEmailConfigStatus,
+  sendPasswordResetEmail,
+  sendVerificationEmail,
+} from './emailService.js';
 
 const BCRYPT_ROUNDS = 12;
 const MAX_FAILED_ATTEMPTS = 5;
@@ -65,11 +69,13 @@ export async function registerUser(input, ipAddress = '') {
     emailVerificationExpires: new Date(Date.now() + VERIFICATION_TTL_MS),
   });
 
-  const emailResult = await sendVerificationEmail({
-    to: user.email,
-    name: user.name,
-    verificationToken: rawVerificationToken,
-  });
+  const emailResult = autoVerify
+    ? { delivered: true, provider: 'auto-verified-demo', previewOnly: false }
+    : await sendVerificationEmail({
+        to: user.email,
+        name: user.name,
+        verificationToken: rawVerificationToken,
+      });
 
   await recordActivity({
     actorId: user._id,
@@ -77,7 +83,11 @@ export async function registerUser(input, ipAddress = '') {
     action: 'USER_REGISTERED',
     entityType: 'Auth',
     entityId: user._id.toString(),
-    metadata: { role: user.role, emailProvider: emailResult.provider },
+    metadata: {
+      role: user.role,
+      emailProvider: emailResult.provider,
+      emailDelivered: Boolean(emailResult.delivered),
+    },
     ipAddress,
   });
 
@@ -85,8 +95,10 @@ export async function registerUser(input, ipAddress = '') {
     user: user.toSafeJSON(),
     emailVerificationRequired: !user.isEmailVerified,
     emailDelivery: {
+      delivered: Boolean(emailResult.delivered),
       provider: emailResult.provider,
       previewOnly: Boolean(emailResult.previewOnly),
+      ...(emailResult.error ? { error: emailResult.error } : {}),
       // Only expose verification token in non-production when local fallback is active for testing/demo
       ...(process.env.NODE_ENV !== 'production' && emailResult.previewOnly
         ? { devVerificationToken: rawVerificationToken }
@@ -96,7 +108,11 @@ export async function registerUser(input, ipAddress = '') {
 }
 
 export async function verifyEmailToken(rawToken, ipAddress = '') {
-  const tokenHash = hashToken(rawToken);
+  const cleanToken = String(rawToken || '').trim();
+  if (!cleanToken) {
+    throw new AppError('Verification token is required.', 400, 'INVALID_VERIFICATION_TOKEN');
+  }
+  const tokenHash = hashToken(cleanToken);
   const user = await User.findOne({
     emailVerificationTokenHash: tokenHash,
     emailVerificationExpires: { $gt: new Date() },
@@ -131,10 +147,34 @@ export async function verifyEmailToken(rawToken, ipAddress = '') {
 }
 
 export async function resendVerification(email, ipAddress = '') {
-  const user = await User.findOne({ email });
+  const emailStatus = getEmailConfigStatus();
+  if (
+    process.env.NODE_ENV === 'production' &&
+    !emailStatus.configured &&
+    process.env.DEMO_AUTO_VERIFY !== 'true'
+  ) {
+    return {
+      queued: false,
+      emailDelivery: {
+        delivered: false,
+        provider: emailStatus.provider,
+        previewOnly: true,
+        error: 'Email verification service is not configured on the server.',
+      },
+    };
+  }
+
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const user = await User.findOne({ email: cleanEmail });
   // Safe response regardless of whether email exists
   if (!user || user.isEmailVerified || user.accountStatus === 'suspended') {
-    return { queued: true };
+    return {
+      queued: true,
+      emailDelivery: {
+        delivered: true,
+        provider: emailStatus.provider,
+      },
+    };
   }
 
   const rawToken = generateOpaqueToken(32);
@@ -154,19 +194,27 @@ export async function resendVerification(email, ipAddress = '') {
     action: 'VERIFICATION_RESENT',
     entityType: 'Auth',
     entityId: user._id.toString(),
+    metadata: { emailProvider: emailResult.provider, emailDelivered: Boolean(emailResult.delivered) },
     ipAddress,
   });
 
   return {
-    queued: true,
-    ...(process.env.NODE_ENV !== 'production' && emailResult.previewOnly
-      ? { devVerificationToken: rawToken }
-      : {}),
+    queued: Boolean(emailResult.delivered),
+    emailDelivery: {
+      delivered: Boolean(emailResult.delivered),
+      provider: emailResult.provider,
+      previewOnly: Boolean(emailResult.previewOnly),
+      ...(emailResult.error ? { error: emailResult.error } : {}),
+      ...(process.env.NODE_ENV !== 'production' && emailResult.previewOnly
+        ? { devVerificationToken: rawToken }
+        : {}),
+    },
   };
 }
 
 export async function loginUser({ email, password }, { ipAddress = '', userAgent = '' } = {}) {
-  const user = await User.findOne({ email }).select(
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  const user = await User.findOne({ email: cleanEmail }).select(
     '+passwordHash +failedLoginAttempts +lockUntil'
   );
 

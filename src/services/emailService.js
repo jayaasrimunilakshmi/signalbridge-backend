@@ -1,7 +1,10 @@
 import { SendEmailCommand } from '@aws-sdk/client-ses';
+import nodemailer from 'nodemailer';
 import { getAwsStatus, getSesClient } from '../config/aws.js';
 
 const devEmailOutbox = [];
+let cachedTransportKey = '';
+let cachedTransporter = null;
 
 const escapeHtml = (v) =>
   String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -10,11 +13,131 @@ export function getDevEmailOutbox() {
   return devEmailOutbox.slice(-20);
 }
 
+export function resolveFrontendOrigin() {
+  const configured = String(process.env.FRONTEND_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  if (configured) return configured;
+  if (process.env.NODE_ENV === 'production') {
+    return 'https://signalbridge-frontend.vercel.app';
+  }
+  return 'http://localhost:5173';
+}
+
+function readSmtpConfig() {
+  const smtpUrl = String(process.env.SMTP_URL || '').trim();
+  const user = String(process.env.SMTP_USER || process.env.EMAIL_USER || '').trim();
+  const pass = String(process.env.SMTP_PASS || process.env.EMAIL_PASS || '');
+  let host = String(process.env.SMTP_HOST || '').trim();
+  const port = Number(process.env.SMTP_PORT || 587);
+  const secure = process.env.SMTP_SECURE ? process.env.SMTP_SECURE === 'true' : port === 465;
+
+  if (!host && user.toLowerCase().endsWith('@gmail.com')) {
+    host = 'smtp.gmail.com';
+  }
+
+  const from = String(
+    process.env.SMTP_FROM || process.env.EMAIL_FROM || process.env.AWS_SES_FROM_EMAIL || user || ''
+  ).trim();
+
+  const configured = Boolean(smtpUrl || (host && user && pass) || (host && !user && port));
+
+  return {
+    configured,
+    smtpUrl,
+    host,
+    port,
+    secure,
+    user,
+    pass,
+    from: from || user,
+  };
+}
+
+export function getEmailConfigStatus() {
+  const smtp = readSmtpConfig();
+  const aws = getAwsStatus();
+
+  if (smtp.configured) {
+    return {
+      configured: true,
+      provider: 'smtp',
+      host: smtp.host || 'smtp-url',
+      port: smtp.port,
+      fromConfigured: Boolean(smtp.from),
+    };
+  }
+
+  if (aws.sesConfigured) {
+    return {
+      configured: true,
+      provider: 'aws-ses',
+      fromConfigured: true,
+    };
+  }
+
+  return {
+    configured: false,
+    provider: process.env.NODE_ENV === 'production' ? 'unconfigured' : 'local-dev-fallback',
+    fromConfigured: false,
+  };
+}
+
+function getSmtpTransporter(smtp) {
+  if (!smtp.configured) return null;
+  const fingerprint = `${smtp.smtpUrl ? 'url' : `${smtp.host}:${smtp.port}:${smtp.secure}`}:${smtp.user}:${Boolean(smtp.pass)}`;
+  if (!cachedTransporter || cachedTransportKey !== fingerprint) {
+    cachedTransporter = smtp.smtpUrl
+      ? nodemailer.createTransport(smtp.smtpUrl)
+      : nodemailer.createTransport({
+          host: smtp.host,
+          port: smtp.port,
+          secure: smtp.secure,
+          ...(smtp.user ? { auth: { user: smtp.user, pass: smtp.pass } } : {}),
+        });
+    cachedTransportKey = fingerprint;
+  }
+  return cachedTransporter;
+}
+
 /**
- * Sends transactional email via Amazon SES when configured,
- * or safely records to local dev outbox when AWS credentials are unavailable.
+ * Sends transactional email via configured SMTP (Nodemailer) or Amazon SES,
+ * or safely records to local dev outbox during local/test execution.
+ * Never claims email delivery succeeded in production when no provider is configured.
  */
 export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, previewMeta = {} }) {
+  const smtp = readSmtpConfig();
+  if (smtp.configured) {
+    try {
+      const transporter = getSmtpTransporter(smtp);
+      const fromAddress = smtp.from || smtp.user || 'no-reply@signalbridge.local';
+      const info = await transporter.sendMail({
+        from: fromAddress.includes('<') ? fromAddress : `SignalBridge <${fromAddress}>`,
+        to,
+        subject,
+        text: textBody,
+        html: htmlBody,
+      });
+      return {
+        delivered: true,
+        provider: 'smtp',
+        previewOnly: false,
+        messageId: info.messageId,
+      };
+    } catch (err) {
+      console.error('[SMTP] Email delivery failed:', err.message);
+      const status = getAwsStatus();
+      if (!status.sesConfigured) {
+        return {
+          delivered: false,
+          provider: 'smtp',
+          previewOnly: false,
+          error: 'Email delivery failed via configured SMTP server. Check SMTP credentials and port/TLS settings.',
+        };
+      }
+    }
+  }
+
   const status = getAwsStatus();
   const sesClient = getSesClient();
 
@@ -35,6 +158,7 @@ export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, 
       return {
         delivered: true,
         provider: 'aws-ses',
+        previewOnly: false,
         messageId: response.MessageId,
       };
     } catch (err) {
@@ -42,12 +166,13 @@ export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, 
       return {
         delivered: false,
         provider: 'aws-ses',
+        previewOnly: false,
         error: 'Email delivery failed via Amazon SES.',
       };
     }
   }
 
-  // Local development fallback (does not pretend SES delivered an email)
+  // Local development / automated test fallback
   const record = {
     to,
     subject,
@@ -63,17 +188,26 @@ export async function sendTransactionalEmail({ to, subject, htmlBody, textBody, 
     if (process.env.NODE_ENV !== 'test') {
       console.info(`[Email:DevFallback] To=${to} Subject="${subject}" Meta=${JSON.stringify(previewMeta)}`);
     }
+    return {
+      delivered: true,
+      provider: 'local-dev-fallback',
+      previewOnly: true,
+    };
   }
 
+  console.error(
+    '[Email] Verification email not sent: neither SMTP (SMTP_HOST/SMTP_USER/SMTP_PASS) nor Amazon SES (AWS_SES_FROM_EMAIL) is configured in production.'
+  );
   return {
-    delivered: true,
-    provider: 'local-dev-fallback',
+    delivered: false,
+    provider: 'unconfigured',
     previewOnly: true,
+    error: 'Email verification service is not configured on the server.',
   };
 }
 
 export async function sendVerificationEmail({ to, name, verificationToken }) {
-  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+  const frontendUrl = resolveFrontendOrigin();
   const verifyUrl = `${frontendUrl}/verify-email?token=${encodeURIComponent(verificationToken)}`;
 
   return sendTransactionalEmail({
@@ -86,6 +220,7 @@ export async function sendVerificationEmail({ to, name, verificationToken }) {
         <p>Hello ${escapeHtml(name)},</p>
         <p>Thank you for registering with SignalBridge. Please confirm your email address to activate your account:</p>
         <p><a href="${verifyUrl}" style="display:inline-block;padding:12px 20px;background:#2563EB;color:#ffffff;text-decoration:none;border-radius:6px;font-weight:bold;">Verify Email</a></p>
+        <p style="font-size:12px;color:#475569;word-break:break-all;">Or open this link in your browser: <a href="${verifyUrl}">${escapeHtml(verifyUrl)}</a></p>
         <p style="font-size:12px;color:#475569;">This verification link expires in 24 hours. If you did not create this account, you can safely ignore this email.</p>
       </div>
     `,
@@ -94,7 +229,7 @@ export async function sendVerificationEmail({ to, name, verificationToken }) {
 }
 
 export async function sendPasswordResetEmail({ to, name, resetToken }) {
-  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:5173';
+  const frontendUrl = resolveFrontendOrigin();
   const resetUrl = `${frontendUrl}/reset-password?token=${encodeURIComponent(resetToken)}`;
 
   return sendTransactionalEmail({

@@ -4,6 +4,7 @@ import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { buildCorsOptions } from './config/cors.js';
 import { getAwsStatus } from './config/aws.js';
+import { getEmailConfigStatus } from './services/emailService.js';
 import { apiRateLimiter } from './middleware/rateLimiter.js';
 import { csrfProtection } from './middleware/csrf.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
@@ -46,15 +47,18 @@ export function createApp() {
   app.use(apiRateLimiter);
   app.use(csrfProtection);
 
-  // Health check for AWS App Runner / load balancers
+  // Health check for Render / AWS App Runner / load balancers
   app.get('/api/health', (req, res) => {
     const aws = getAwsStatus();
+    const email = getEmailConfigStatus();
     res.status(200).json({
       success: true,
       service: 'signalbridge-api',
       status: 'healthy',
       timestamp: new Date().toISOString(),
       awsMode: aws.mode,
+      emailProvider: email.provider,
+      emailConfigured: email.configured,
     });
   });
 

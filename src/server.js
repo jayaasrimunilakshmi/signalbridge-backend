@@ -4,6 +4,7 @@ import { connectDatabase, disconnectDatabase } from './config/database.js';
 import { createApp } from './app.js';
 import { attachSocketServer } from './services/socketService.js';
 import { scanAndEscalateOverdueIncidents } from './services/escalationService.js';
+import { getEmailConfigStatus } from './services/emailService.js';
 
 const PORT = Number(process.env.PORT) || 5000;
 const ESCALATION_SWEEP_MS = Number(process.env.ESCALATION_SWEEP_MS) || 60000;
@@ -24,7 +25,10 @@ async function start() {
   if (sweepTimer.unref) sweepTimer.unref();
 
   server.listen(PORT, () => {
-    console.log(`[SignalBridge API] HTTP + Socket.IO listening on port ${PORT} (${process.env.NODE_ENV || 'development'})`);
+    const emailStatus = getEmailConfigStatus();
+    console.log(
+      `[SignalBridge API] HTTP + Socket.IO listening on port ${PORT} (${process.env.NODE_ENV || 'development'}, email=${emailStatus.provider})`
+    );
   });
 
   const shutdown = async (signal) => {

@@ -25,9 +25,17 @@ export const getCsrfToken = asyncHandler(async (req, res) => {
 
 export const register = asyncHandler(async (req, res) => {
   const result = await registerUser(req.body, req.ip);
+  const message = result.user.isEmailVerified
+    ? 'Registration successful. Your account is verified and ready to sign in.'
+    : result.emailDelivery?.delivered && !result.emailDelivery?.previewOnly
+    ? 'Registration successful. Please check your email inbox for your verification link before signing in.'
+    : result.emailDelivery?.previewOnly
+    ? 'Registration created. Email verification is required before signing in (local fallback mode active).'
+    : 'Account created, but the verification email could not be delivered right now. Please try Resend Verification once email delivery is configured.';
+
   res.status(201).json({
     success: true,
-    message: 'Registration successful. Please check your email to verify your account.',
+    message,
     data: result,
   });
 });
@@ -43,10 +51,20 @@ export const verifyEmail = asyncHandler(async (req, res) => {
 
 export const resendVerificationEmail = asyncHandler(async (req, res) => {
   const result = await resendVerification(req.body.email, req.ip);
+  const delivered = result?.emailDelivery?.delivered !== false;
   res.status(200).json({
     success: true,
-    message: 'If the account exists and is unverified, a new verification email has been dispatched.',
-    data: result,
+    message: delivered
+      ? 'If the account exists and is unverified, a verification email has been dispatched.'
+      : result?.emailDelivery?.error ||
+        'Email verification service is not configured on the server yet.',
+    data: {
+      ...result,
+      // Keep top-level devVerificationToken backward compatibility for existing UI callers
+      ...(result?.emailDelivery?.devVerificationToken
+        ? { devVerificationToken: result.emailDelivery.devVerificationToken }
+        : {}),
+    },
   });
 });
 

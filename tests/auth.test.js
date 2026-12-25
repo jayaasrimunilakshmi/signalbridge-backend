@@ -2,6 +2,7 @@ import { after, before, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import request from 'supertest';
 import { clearTestDb, createAuthenticatedAgent, extractCookieValue, setupTestDb, teardownTestDb } from './testHelpers.js';
+import { getEmailConfigStatus, resolveFrontendOrigin, sendTransactionalEmail } from '../src/services/emailService.js';
 
 let app;
 
@@ -291,5 +292,95 @@ describe('Authentication & Session Security', () => {
     const csrfCookieHeader = (crossSiteCsrf.headers['set-cookie'] || [])[0] || '';
     assert.ok(csrfCookieHeader.includes('SameSite=None'));
     assert.ok(csrfCookieHeader.includes('Secure'));
+  });
+
+  it('supports Nodemailer SMTP detection, avoids fake production delivery, and lets unverified users resend verification to sign in without data loss', async () => {
+    // SMTP config detection & production honesty when unconfigured
+    const prevEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      SMTP_HOST: process.env.SMTP_HOST,
+      SMTP_USER: process.env.SMTP_USER,
+      SMTP_PASS: process.env.SMTP_PASS,
+      FRONTEND_URL: process.env.FRONTEND_URL,
+    };
+
+    try {
+      process.env.SMTP_HOST = 'smtp.example.org';
+      process.env.SMTP_USER = 'mailer@example.org';
+      process.env.SMTP_PASS = 'secret-pass';
+      const smtpStatus = getEmailConfigStatus();
+      assert.equal(smtpStatus.configured, true);
+      assert.equal(smtpStatus.provider, 'smtp');
+
+      delete process.env.SMTP_HOST;
+      delete process.env.SMTP_USER;
+      delete process.env.SMTP_PASS;
+      process.env.NODE_ENV = 'production';
+      delete process.env.FRONTEND_URL;
+
+      assert.equal(resolveFrontendOrigin(), 'https://signalbridge-frontend.vercel.app');
+      const unconfiguredStatus = getEmailConfigStatus();
+      assert.equal(unconfiguredStatus.configured, false);
+      assert.equal(unconfiguredStatus.provider, 'unconfigured');
+
+      const prodFailResult = await sendTransactionalEmail({
+        to: 'user@example.com',
+        subject: 'Test',
+        textBody: 'Body',
+        htmlBody: '<p>Body</p>',
+      });
+      assert.equal(prodFailResult.delivered, false);
+      assert.equal(prodFailResult.provider, 'unconfigured');
+    } finally {
+      Object.assign(process.env, prevEnv);
+      if (prevEnv.SMTP_HOST === undefined) delete process.env.SMTP_HOST;
+      if (prevEnv.SMTP_USER === undefined) delete process.env.SMTP_USER;
+      if (prevEnv.SMTP_PASS === undefined) delete process.env.SMTP_PASS;
+      if (prevEnv.FRONTEND_URL === undefined) delete process.env.FRONTEND_URL;
+    }
+
+    // Resend verification activates existing user without losing profile/role data
+    const reg = await request(app).post('/api/auth/register').send({
+      name: 'Resend User',
+      email: 'resend-test@example.com',
+      phone: '+91 98765 11223',
+      password: 'Password123!',
+      confirmPassword: 'Password123!',
+      role: 'volunteer',
+      serviceArea: 'Adyar',
+      acceptedTerms: true,
+    });
+    assert.equal(reg.status, 201);
+    assert.equal(reg.body.data.user.isEmailVerified, false);
+
+    const resendRes = await request(app)
+      .post('/api/auth/resend-verification')
+      .send({ email: 'resend-test@example.com' });
+    assert.equal(resendRes.status, 200);
+    const freshToken = resendRes.body?.data?.devVerificationToken;
+    assert.ok(freshToken);
+
+    const verifyRes = await request(app)
+      .post('/api/auth/verify-email')
+      .send({ token: freshToken });
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.body.data.user.isEmailVerified, true);
+    assert.equal(verifyRes.body.data.user.accountStatus, 'active');
+    assert.equal(verifyRes.body.data.user.name, 'Resend User');
+    assert.equal(verifyRes.body.data.user.phone, '+91 98765 11223');
+    assert.equal(verifyRes.body.data.user.serviceArea, 'Adyar');
+
+    const loginAfter = await request(app).post('/api/auth/login').send({
+      email: 'resend-test@example.com',
+      password: 'Password123!',
+    });
+    assert.equal(loginAfter.status, 200);
+    assert.equal(loginAfter.body.data.user.email, 'resend-test@example.com');
+
+    // /api/health exposes non-secret email status
+    const healthRes = await request(app).get('/api/health');
+    assert.equal(healthRes.status, 200);
+    assert.ok('emailProvider' in healthRes.body);
+    assert.ok('emailConfigured' in healthRes.body);
   });
 });
